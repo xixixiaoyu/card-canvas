@@ -41,9 +41,13 @@ create table if not exists public.cards (
   updated_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
   server_updated_at timestamptz not null default now(),
   is_deleted boolean not null default false,
+  purged boolean not null default false,
   sync_client_id text not null default '',
   primary key (user_id, id)
 );
+
+alter table public.cards
+  add column if not exists purged boolean not null default false;
 
 create table if not exists public.attachments (
   user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
@@ -162,7 +166,9 @@ returns trigger
 language plpgsql
 as $$
 begin
-  new.server_updated_at = now();
+  -- clock_timestamp() reflects statement execution time instead of the
+  -- transaction start time, reducing late commits from sinking behind cursors.
+  new.server_updated_at = clock_timestamp();
   return new;
 end;
 $$;

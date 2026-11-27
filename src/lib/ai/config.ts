@@ -31,9 +31,14 @@ function normalizeEndpoint(value: unknown) {
 
   try {
     const url = new URL(endpoint)
-    return url.protocol === 'https:' || url.protocol === 'http:'
-      ? endpoint
-      : DEFAULT_AI_ENDPOINT
+    if (url.protocol === 'https:') return endpoint
+    if (
+      url.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    ) {
+      return endpoint
+    }
+    return DEFAULT_AI_ENDPOINT
   } catch {
     return DEFAULT_AI_ENDPOINT
   }
@@ -58,11 +63,20 @@ export function normalizeAIConfig(value: unknown): AIConfig {
       ? DEFAULT_AI_MODEL
       : sourceModel
 
+  const apiKey =
+    typeof source.apiKey === 'string' ? source.apiKey.trim().slice(0, 4096) : ''
+  const apiKeyEndpoint =
+    typeof source.apiKeyEndpoint === 'string'
+      ? source.apiKeyEndpoint.trim().slice(0, 2048)
+      : undefined
+
   return {
-    apiKey:
-      typeof source.apiKey === 'string'
-        ? source.apiKey.trim().slice(0, 4096)
-        : '',
+    apiKey,
+    ...(apiKey
+      ? { apiKeyEndpoint: apiKeyEndpoint || baseUrl }
+      : apiKeyEndpoint
+        ? { apiKeyEndpoint }
+        : {}),
     baseUrl,
     model,
     enableWormhole: source.enableWormhole !== false,
@@ -71,10 +85,32 @@ export function normalizeAIConfig(value: unknown): AIConfig {
   }
 }
 
+export function aiKeyMatchesEndpoint(config: AIConfig) {
+  return (
+    !config.apiKey ||
+    !config.apiKeyEndpoint ||
+    config.apiKeyEndpoint === normalizeEndpoint(config.baseUrl)
+  )
+}
+
 export function loadAIConfig(storage: Storage | null = browserStorage()) {
   try {
     const raw = storage?.getItem(AI_CONFIG_STORAGE_KEY)
-    return raw ? normalizeAIConfig(JSON.parse(raw)) : { ...DEFAULT_AI_CONFIG }
+    if (!raw) return { ...DEFAULT_AI_CONFIG }
+
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const normalized = normalizeAIConfig(parsed)
+    const storedScope =
+      typeof parsed.apiKeyEndpoint === 'string'
+        ? parsed.apiKeyEndpoint.trim()
+        : ''
+    const keyBelongsToEndpoint =
+      storedScope === normalized.baseUrl ||
+      (!storedScope && normalized.baseUrl === DEFAULT_AI_ENDPOINT)
+    if (normalized.apiKey && !keyBelongsToEndpoint) {
+      return { ...normalized, apiKey: '', apiKeyEndpoint: undefined }
+    }
+    return normalized
   } catch {
     return { ...DEFAULT_AI_CONFIG }
   }
@@ -83,8 +119,17 @@ export function loadAIConfig(storage: Storage | null = browserStorage()) {
 export function saveAIConfig(
   config: AIConfig,
   storage: Storage | null = browserStorage(),
+  previousConfig?: AIConfig,
 ) {
-  const normalized = normalizeAIConfig(config)
+  let normalized = normalizeAIConfig(config)
+  if (
+    previousConfig &&
+    previousConfig.baseUrl !== normalized.baseUrl &&
+    previousConfig.apiKey &&
+    normalized.apiKey === previousConfig.apiKey
+  ) {
+    normalized = { ...normalized, apiKey: '', apiKeyEndpoint: undefined }
+  }
 
   try {
     storage?.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(normalized))
@@ -99,5 +144,8 @@ export function clearAISecret(
   config: AIConfig,
   storage: Storage | null = browserStorage(),
 ) {
-  return saveAIConfig({ ...config, apiKey: '' }, storage)
+  return saveAIConfig(
+    { ...config, apiKey: '', apiKeyEndpoint: undefined },
+    storage,
+  )
 }

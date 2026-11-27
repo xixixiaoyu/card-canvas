@@ -229,4 +229,21 @@ describe('DeepSeek client', () => {
     ).rejects.toMatchObject({ code: 'missing_key' })
     expect(fetchMock).not.toHaveBeenCalled()
   })
+
+  it('never sends a key to an endpoint it was not authorized for', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      chatCompletion(
+        {
+          ...config,
+          baseUrl: 'https://other.example/v1/chat/completions',
+          apiKeyEndpoint: '/api/deepseek',
+        },
+        [{ role: 'user', content: 'test' }],
+      ),
+    ).rejects.toMatchObject({ code: 'missing_key' })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
 })

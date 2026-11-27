@@ -12,13 +12,16 @@ import {
 } from '@lucide/vue'
 import { useAuthStore } from '../../stores/auth'
 import { useSyncStore } from '../../stores/sync'
+import { useToastStore } from '../../stores/toast'
 import AuthModal from './AuthModal.vue'
 
 const auth = useAuthStore()
 const sync = useSyncStore()
+const toast = useToastStore()
 const rootEl = ref<HTMLElement | null>(null)
 const menuOpen = ref(false)
 const authOpen = ref(false)
+const resolvingConflictKey = ref<string | null>(null)
 
 const initial = computed(() => auth.email.slice(0, 1).toUpperCase() || 'C')
 const statusTone = computed(() => {
@@ -57,12 +60,31 @@ function handleKeydown(event: KeyboardEvent) {
 }
 
 async function signOut() {
+  await sync.synchronize()
+  await sync.refreshPendingCount()
+  if (sync.pendingCount > 0 || sync.conflicts.length > 0) {
+    toast.push('仍有未同步修改或冲突，请先处理后再退出账号。', {
+      tone: 'error',
+      timeout: 5000,
+    })
+    return
+  }
   closeMenu()
   await auth.signOut()
 }
 
 async function syncNow() {
   await sync.synchronize()
+}
+
+async function resolveConflict(key: string, strategy: 'local' | 'remote') {
+  if (resolvingConflictKey.value) return
+  resolvingConflictKey.value = key
+  try {
+    await sync.resolveConflict(key, strategy)
+  } finally {
+    resolvingConflictKey.value = null
+  }
 }
 
 watch(
@@ -188,6 +210,46 @@ onBeforeUnmount(() => {
           >
             {{ sync.error }}
           </p>
+          <div
+            v-if="sync.conflicts.length"
+            class="mt-2.5 space-y-2 rounded-xl border border-amber-700/15 bg-amber-500/[0.05] p-2.5 dark:border-amber-200/10 dark:bg-amber-200/[0.03]"
+            data-sync-conflicts
+          >
+            <p
+              class="text-[10px] font-medium text-amber-800 dark:text-amber-200"
+            >
+              {{ sync.conflicts.length }} 个跨设备冲突
+            </p>
+            <div
+              v-for="conflict in sync.conflicts.slice(0, 3)"
+              :key="conflict.key"
+              class="rounded-lg border border-amber-700/10 bg-white/45 px-2 py-1.5 dark:border-white/[0.06] dark:bg-white/[0.025]"
+            >
+              <p
+                class="truncate font-mono text-[8px] text-stone-500 dark:text-zinc-400"
+              >
+                {{ conflict.table }} · {{ conflict.recordId }}
+              </p>
+              <div class="mt-1.5 flex gap-1.5">
+                <button
+                  type="button"
+                  class="rounded-full border border-stone-200/80 px-2 py-1 text-[8px] text-stone-600 hover:bg-white disabled:opacity-40 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+                  :disabled="Boolean(resolvingConflictKey)"
+                  @click="resolveConflict(conflict.key, 'local')"
+                >
+                  保留本机
+                </button>
+                <button
+                  type="button"
+                  class="rounded-full bg-stone-900 px-2 py-1 text-[8px] text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900"
+                  :disabled="Boolean(resolvingConflictKey)"
+                  @click="resolveConflict(conflict.key, 'remote')"
+                >
+                  采用云端
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="flex flex-col p-1.5">

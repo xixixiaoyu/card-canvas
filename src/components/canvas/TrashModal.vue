@@ -43,7 +43,7 @@ async function loadTrash() {
   loading.value = true
   try {
     cards.value = (await db.cards.toArray())
-      .filter((card) => card.isDeleted)
+      .filter((card) => card.isDeleted && !card.purged)
       .sort((a, b) => b.updatedAt - a.updatedAt)
   } finally {
     loading.value = false

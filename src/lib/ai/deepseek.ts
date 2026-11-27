@@ -4,6 +4,7 @@ import type {
   AIErrorCode,
   AIMessage,
 } from '../../types/ai'
+import { aiKeyMatchesEndpoint } from './config'
 import {
   parseGeneratedTitle,
   parseGeneratedZoneTitle,
@@ -203,6 +204,12 @@ export async function chatCompletion(
 ) {
   if (!config.apiKey.trim()) {
     throw new AIClientError('missing_key', '请先在 AI 设置中填写 API Key。')
+  }
+  if (!aiKeyMatchesEndpoint(config)) {
+    throw new AIClientError(
+      'missing_key',
+      'API 端点已经变更，请重新确认并填写这个端点对应的 API Key。',
+    )
   }
   if (options.signal?.aborted) {
     throw new AIClientError('aborted', 'AI 请求已取消。')

@@ -3,12 +3,14 @@ import { db } from '../src/db'
 import {
   installSyncTracking,
   queueFullWorkspaceSnapshot,
+  reconcileOutbox,
   withSyncTrackingSuppressed,
 } from '../src/lib/sync/tracker'
 
 describe('sync outbox tracker', () => {
   beforeEach(async () => {
     installSyncTracking()
+    localStorage.clear()
     await db.delete()
     await db.open()
   })
@@ -135,6 +137,74 @@ describe('sync outbox tracker', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 25))
     expect(await db.syncOutbox.count()).toBe(0)
+  })
+
+  it('recovers a local write whose follow-up outbox transaction was lost', async () => {
+    await withSyncTrackingSuppressed(async () => {
+      await db.cards.put({
+        id: 'card-missed-outbox',
+        title: '仍需上传',
+        content: '',
+        tags: [],
+        createdAt: 1,
+        updatedAt: 2,
+      })
+    })
+    expect(await db.syncOutbox.count()).toBe(0)
+
+    await reconcileOutbox()
+
+    expect(await db.syncOutbox.get('cards:card-missed-outbox')).toMatchObject({
+      operation: 'upsert',
+      payload: { title: '仍需上传' },
+    })
+  })
+
+  it('does not re-queue a clean server revision', async () => {
+    await withSyncTrackingSuppressed(async () => {
+      await db.cards.put({
+        id: 'card-clean',
+        title: '已同步',
+        content: '',
+        tags: [],
+        createdAt: 1,
+        updatedAt: 2000,
+        serverUpdatedAt: new Date(2000).toISOString(),
+      })
+    })
+
+    await reconcileOutbox()
+
+    expect(await db.syncOutbox.get('cards:card-clean')).toBeUndefined()
+  })
+
+  it('recovers a hard deletion from the synchronous deletion journal', async () => {
+    localStorage.setItem(
+      'card-canvas:sync-deletions',
+      JSON.stringify({
+        'connections:connection-lost': {
+          table: 'connections',
+          recordId: 'connection-lost',
+          payload: {
+            id: 'connection-lost',
+            boardId: 'board-main',
+            fromCardId: 'card-a',
+            toCardId: 'card-b',
+          },
+          updatedAt: 3000,
+        },
+      }),
+    )
+
+    await reconcileOutbox()
+
+    expect(
+      await db.syncOutbox.get('connections:connection-lost'),
+    ).toMatchObject({
+      operation: 'delete',
+      recordId: 'connection-lost',
+    })
+    expect(localStorage.getItem('card-canvas:sync-deletions')).toBeNull()
   })
 
   it('never claims fixed demo records into a cloud snapshot', async () => {

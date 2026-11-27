@@ -51,4 +51,43 @@ describe('sync account isolation', () => {
     expect(await db.syncOutbox.count()).toBe(0)
     expect(supabaseApi.getSupabaseClient).not.toHaveBeenCalled()
   })
+
+  it('exposes the local owner and can close the account workspace', async () => {
+    await db.syncMeta.put({
+      key: SYNC_META_KEYS.ownerId,
+      value: 'owner-a',
+    })
+    await db.cards.put({
+      id: 'card-private',
+      title: '私有卡片',
+      content: '正文',
+      tags: [],
+      createdAt: 1,
+      updatedAt: 1,
+    })
+    await db.syncOutbox.put({
+      key: 'cards:card-private',
+      table: 'cards',
+      recordId: 'card-private',
+      operation: 'upsert',
+      payload: {
+        id: 'card-private',
+        title: '私有卡片',
+        content: '正文',
+        tags: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      updatedAt: 1,
+    })
+
+    const sync = useSyncStore()
+    await expect(sync.probeOwner()).resolves.toBe('owner-a')
+    await sync.clearLocalWorkspace()
+
+    expect(sync.ownerId).toBeNull()
+    expect(await db.cards.count()).toBe(0)
+    expect(await db.syncOutbox.count()).toBe(0)
+    expect(await db.syncMeta.get(SYNC_META_KEYS.ownerId)).toBeUndefined()
+  })
 })

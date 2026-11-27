@@ -21,6 +21,8 @@ interface MockOptions {
   missingTables?: string[]
   missingColumns?: Record<string, string[]>
   serverUpdatedAt?: string
+  remoteRows?: Record<string, Array<Record<string, unknown>>>
+  updateMisses?: string[]
 }
 
 function createSupabaseMock(options: MockOptions = {}) {
@@ -28,33 +30,54 @@ function createSupabaseMock(options: MockOptions = {}) {
     code: 'PGRST205',
     message: 'Could not find the table in the schema cache',
   }
-  const upsert = vi.fn(
-    (table: string, rows: Array<Record<string, unknown>>) => {
+  const write = vi.fn(
+    (
+      kind: 'insert' | 'update',
+      table: string,
+      rows: Array<Record<string, unknown>>,
+    ) => {
       const missingColumn = options.missingColumns?.[table]?.find((column) =>
         rows.some((row) => column in row),
       )
-      return {
-        select: () =>
-          Promise.resolve({
-            data: options.missingTables?.includes(table)
-              ? null
-              : rows.map((row) => ({
-                  id: row.id,
-                  server_updated_at:
-                    options.serverUpdatedAt ?? '2026-11-14T08:30:00.000Z',
-                })),
-            error: options.missingTables?.includes(table)
-              ? missingTableError
-              : missingColumn
-                ? {
-                    code: 'PGRST204',
-                    message: `Could not find the '${missingColumn}' column of '${table}' in the schema cache`,
-                  }
-                : null,
-          }),
-      }
+      const missed =
+        kind === 'update' &&
+        rows.some((row) => options.updateMisses?.includes(String(row.id)))
+      return Promise.resolve({
+        data:
+          options.missingTables?.includes(table) || missed
+            ? []
+            : rows.map((row) => ({
+                ...row,
+                id: row.id,
+                server_updated_at:
+                  options.serverUpdatedAt ?? '2026-11-14T08:30:00.000Z',
+              })),
+        error: options.missingTables?.includes(table)
+          ? missingTableError
+          : missingColumn
+            ? {
+                code: 'PGRST204',
+                message: `Could not find the '${missingColumn}' column of '${table}' in the schema cache`,
+              }
+            : null,
+      })
     },
   )
+  const insert = vi.fn(
+    (
+      table: string,
+      rows: Array<Record<string, unknown>> | Record<string, unknown>,
+    ) => ({
+      select: () => write('insert', table, Array.isArray(rows) ? rows : [rows]),
+    }),
+  )
+  const update = vi.fn((table: string, row: Record<string, unknown>) => {
+    const query = {
+      eq: () => query,
+      select: () => write('update', table, [row]),
+    }
+    return query
+  })
   const client = {
     from(table: string) {
       return {
@@ -63,9 +86,10 @@ function createSupabaseMock(options: MockOptions = {}) {
             eq: () => query,
             or: () => query,
             order: () => query,
+            gt: () => query,
             limit: () =>
               Promise.resolve({
-                data: [],
+                data: options.remoteRows?.[table] ?? [],
                 error: options.missingTables?.includes(table)
                   ? missingTableError
                   : column && options.missingColumns?.[table]?.includes(column)
@@ -73,11 +97,15 @@ function createSupabaseMock(options: MockOptions = {}) {
                         code: '42703',
                         message: `column ${table}.${column} does not exist`,
                       }
-                    : null,
+                    : options.pullError &&
+                        (!options.pullErrorTable ||
+                          options.pullErrorTable === table)
+                      ? options.pullError
+                      : null,
               }),
             range: () =>
               Promise.resolve({
-                data: [],
+                data: options.remoteRows?.[table] ?? [],
                 error: options.missingTables?.includes(table)
                   ? missingTableError
                   : options.pullError &&
@@ -96,7 +124,10 @@ function createSupabaseMock(options: MockOptions = {}) {
           }
           return query
         },
-        upsert: (rows: Array<Record<string, unknown>>) => upsert(table, rows),
+        insert: (
+          rows: Array<Record<string, unknown>> | Record<string, unknown>,
+        ) => insert(table, rows),
+        update: (row: Record<string, unknown>) => update(table, row),
       }
     },
     channel() {
@@ -111,7 +142,7 @@ function createSupabaseMock(options: MockOptions = {}) {
     },
     removeChannel: () => Promise.resolve(),
   }
-  return { client, upsert }
+  return { client, write }
 }
 
 describe('sync reliability', () => {
@@ -150,7 +181,7 @@ describe('sync reliability', () => {
       payload: tombstone,
       updatedAt: 5000,
     })
-    const { client, upsert } = createSupabaseMock({
+    const { client, write } = createSupabaseMock({
       pullError: { message: 'temporary pull failure' },
     })
     supabaseApi.getSupabaseClient.mockResolvedValue(client)
@@ -158,8 +189,9 @@ describe('sync reliability', () => {
     const sync = useSyncStore()
     await sync.start('user-a')
 
-    expect(upsert).toHaveBeenCalledTimes(1)
-    expect(upsert.mock.calls[0]?.[1]).toEqual([
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write.mock.calls[0]?.[0]).toBe('insert')
+    expect(write.mock.calls[0]?.[2]).toEqual([
       expect.objectContaining({
         id: 'card-delete',
         title: '',
@@ -198,11 +230,130 @@ describe('sync reliability', () => {
     const sync = useSyncStore()
     await sync.start('user-a')
 
+    expect(sync.error).toBeNull()
     expect(sync.phase).toBe('synced')
     expect(await db.syncOutbox.count()).toBe(0)
     expect((await db.cards.get('card-local'))?.updatedAt).toBe(
       Date.parse('2026-11-14T09:00:00.000Z'),
     )
+  })
+
+  it('keeps local work and exposes a conflict instead of overwriting a newer remote revision', async () => {
+    const base = '2026-11-13T08:00:00.000Z'
+    const remoteTime = '2026-11-14T10:00:00.000Z'
+    const card = {
+      id: 'card-conflict',
+      title: '本机旧编辑',
+      content: '本机草稿',
+      tags: [],
+      createdAt: 1000,
+      updatedAt: Date.parse('2026-11-13T09:00:00.000Z'),
+      serverUpdatedAt: base,
+    }
+    await db.cards.put(card)
+    await db.syncOutbox.put({
+      key: 'cards:card-conflict',
+      table: 'cards',
+      recordId: card.id,
+      operation: 'upsert',
+      payload: card,
+      updatedAt: card.updatedAt,
+      baseServerUpdatedAt: base,
+      changeId: 'change-conflict',
+    })
+    const remote = {
+      id: card.id,
+      title: '云端新编辑',
+      content: '云端正文',
+      tags: [],
+      highlights: null,
+      created_at: 1000,
+      updated_at: Date.parse(remoteTime),
+      is_deleted: false,
+      server_updated_at: remoteTime,
+    }
+    const { client } = createSupabaseMock({
+      updateMisses: [card.id],
+      remoteRows: { cards: [remote] },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+
+    expect(sync.error).toContain('跨设备同步冲突')
+    expect(await db.syncOutbox.get('cards:card-conflict')).toBeDefined()
+    expect(sync.conflicts).toHaveLength(1)
+    expect((await db.cards.get(card.id))?.content).toBe('本机草稿')
+
+    await sync.resolveConflict('cards:card-conflict', 'remote')
+    expect(await db.syncOutbox.get('cards:card-conflict')).toBeUndefined()
+    expect(await db.syncConflicts.get('cards:card-conflict')).toBeUndefined()
+    expect((await db.cards.get(card.id))?.content).toBe('云端正文')
+  })
+
+  it('applies a permanent remote tombstone by clearing every reachable local copy', async () => {
+    await db.cards.put({
+      id: 'card-purged-remote',
+      title: '待永久删除',
+      content: '敏感正文',
+      tags: ['敏感'],
+      createdAt: 1000,
+      updatedAt: 2000,
+      serverUpdatedAt: new Date(2000).toISOString(),
+    })
+    await db.attachments.put({
+      id: 'attachment-purged',
+      cardId: 'card-purged-remote',
+      fileName: 'image.webp',
+      mimeType: 'image/webp',
+      size: 1,
+      width: 1,
+      height: 1,
+      dataUrl: 'data:image/webp;base64,AA==',
+      createdAt: 1000,
+      updatedAt: 2000,
+    })
+    await db.cardVersions.put({
+      id: 'version-purged',
+      cardId: 'card-purged-remote',
+      title: '旧标题',
+      content: '旧正文',
+      tags: [],
+      snapshotAt: 1500,
+    })
+    const { client } = createSupabaseMock({
+      remoteRows: {
+        cards: [
+          {
+            id: 'card-purged-remote',
+            title: '',
+            content: '',
+            tags: [],
+            highlights: null,
+            created_at: 1000,
+            updated_at: 3000,
+            is_deleted: true,
+            purged: true,
+            server_updated_at: '2026-11-15T10:00:00.000Z',
+          },
+        ],
+      },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+
+    expect(await db.cards.get('card-purged-remote')).toMatchObject({
+      title: '',
+      content: '',
+      tags: [],
+      isDeleted: true,
+      purged: true,
+    })
+    expect(await db.attachments.get('attachment-purged')).toBeUndefined()
+    expect(await db.cardVersions.get('version-purged')).toBeUndefined()
   })
 
   it('turns startup failures into a recoverable sync error', async () => {
@@ -253,7 +404,7 @@ describe('sync reliability', () => {
         updatedAt: 5000,
       },
     ])
-    const { client, upsert } = createSupabaseMock({
+    const { client, write } = createSupabaseMock({
       missingTables: ['board_zones'],
     })
     supabaseApi.getSupabaseClient.mockResolvedValue(client)
@@ -261,13 +412,16 @@ describe('sync reliability', () => {
     const sync = useSyncStore()
     await sync.start('user-a')
 
+    expect(sync.error).toBeNull()
     expect(sync.phase).toBe('synced')
     expect(sync.zoneCloudMissing).toBe(true)
-    expect(upsert).toHaveBeenCalledWith(
+    expect(write).toHaveBeenCalledWith(
+      'insert',
       'board_zones',
       expect.arrayContaining([expect.objectContaining({ id: zone.id })]),
     )
-    expect(upsert).toHaveBeenCalledWith(
+    expect(write).toHaveBeenCalledWith(
+      'insert',
       'cards',
       expect.arrayContaining([expect.objectContaining({ id: card.id })]),
     )
@@ -297,21 +451,23 @@ describe('sync reliability', () => {
     const options: MockOptions = {
       missingColumns: { board_items: ['zone_id'] },
     }
-    const { client, upsert } = createSupabaseMock(options)
+    const { client, write } = createSupabaseMock(options)
     supabaseApi.getSupabaseClient.mockResolvedValue(client)
 
     const sync = useSyncStore()
     await sync.start('user-a')
 
+    expect(sync.error).toBeNull()
     expect(sync.zoneCloudMissing).toBe(true)
     expect(
       await db.syncOutbox.get('boardItems:projection-zoned'),
     ).toBeUndefined()
-    const fallbackRows = upsert.mock.calls.find(
+    const fallbackRows = write.mock.calls.find(
       (call) =>
-        call[0] === 'board_items' &&
-        call[1].every((row) => !Object.hasOwn(row, 'zone_id')),
-    )?.[1]
+        call[0] === 'insert' &&
+        call[1] === 'board_items' &&
+        call[2].every((row) => !Object.hasOwn(row, 'zone_id')),
+    )?.[2]
     expect(fallbackRows).toEqual([
       expect.objectContaining({ id: item.id, x: 12, y: 24 }),
     ])
@@ -320,7 +476,7 @@ describe('sync reliability', () => {
     await sync.synchronize()
 
     expect(sync.zoneCloudMissing).toBe(false)
-    expect(upsert).toHaveBeenCalledWith('board_items', [
+    expect(write).toHaveBeenCalledWith('insert', 'board_items', [
       expect.objectContaining({ id: item.id, zone_id: item.zoneId }),
     ])
   })

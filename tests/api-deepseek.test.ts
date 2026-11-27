@@ -3,6 +3,7 @@ import handler from '../api/deepseek'
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('production DeepSeek proxy', () => {
@@ -53,7 +54,57 @@ describe('production DeepSeek proxy', () => {
         headers: expect.objectContaining({
           Authorization: 'Bearer local-test-key',
         }),
+        signal: expect.any(AbortSignal),
       }),
     )
+  })
+
+  it('rejects oversized payloads before forwarding them', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const response = await handler(
+      new Request('https://card-canvas.test/api/deepseek', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer oversized-test-key',
+          'Content-Type': 'application/json',
+        },
+        body: 'x'.repeat(70_000),
+      }),
+    )
+
+    expect(response.status).toBe(413)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('aborts an upstream request when the application timeout expires', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          )
+        }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pending = handler(
+      new Request('https://card-canvas.test/api/deepseek', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer timeout-test-key',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(30_001)
+    const response = await pending
+
+    expect(response.status).toBe(504)
   })
 })

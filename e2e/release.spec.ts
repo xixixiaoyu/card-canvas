@@ -12,7 +12,7 @@ test('? opens the shortcut map and Escape closes it', async ({ page }) => {
   await expect(dialog).toContainText('Navigate')
   await expect(dialog).toContainText('Focus')
   await expect(dialog).toContainText('Compose')
-  await expect(dialog).toContainText('v1.19.0')
+  await expect(dialog).toContainText('v1.20.0')
 
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
@@ -47,6 +47,39 @@ test('HUD help opens the map and the backdrop closes it', async ({ page }) => {
   await expect(dialog).toBeHidden()
 })
 
+test('a local account workspace is hidden until its session is restored', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await expect(page.locator('[data-world-item]')).toHaveCount(3)
+  await page.evaluate(async () => {
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('card-canvas')
+      request.onsuccess = () => {
+        const database = request.result
+        const transaction = database.transaction('syncMeta', 'readwrite')
+        transaction.objectStore('syncMeta').put({
+          key: 'owner-id',
+          value: 'protected-owner',
+        })
+        transaction.oncomplete = () => {
+          database.close()
+          resolve()
+        }
+        transaction.onerror = () => reject(transaction.error)
+      }
+      request.onerror = () => reject(request.error)
+    })
+  })
+
+  await page.reload()
+  await expect(page.getByText('登录后继续访问本机云端副本')).toBeVisible()
+  await expect(page.locator('[data-world-item]')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '重新登录' })).toBeVisible()
+  await page.keyboard.press('Control+k')
+  await expect(page.locator('[data-quick-capture]')).toHaveCount(0)
+})
+
 test('an empty board invites the first capture and fades away', async ({
   page,
 }) => {
@@ -73,14 +106,14 @@ test('an empty board invites the first capture and fades away', async ({
   await expect(page.locator('[data-world-item]')).toContainText('第一块灵感')
 })
 
-test('v1.19.0 metadata is present in the shell and document head', async ({
+test('v1.20.0 metadata is present in the shell and document head', async ({
   page,
 }) => {
   await page.goto('/')
-  await expect(page.locator('.brand-subtitle')).toContainText('v1.19.0')
+  await expect(page.locator('.brand-subtitle')).toContainText('v1.20.0')
   await expect(
     page.locator('footer').filter({ hasText: 'Local-first' }),
-  ).toContainText('v1.19.0')
+  ).toContainText('v1.20.0')
 
   await expect(page.locator('meta[name="application-name"]')).toHaveAttribute(
     'content',

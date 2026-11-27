@@ -159,3 +159,80 @@ test('pasting an image creates a card with an undoable attachment', async ({
       .locator('.atomic-image img'),
   ).toBeVisible()
 })
+
+test('pasted images stay on the board that was active when paste started', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const original = globalThis.createImageBitmap
+    if (!original) return
+    globalThis.createImageBitmap = (async (
+      ...args: Parameters<typeof original>
+    ) => {
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      return original(...args)
+    }) as typeof original
+  })
+  await page.goto('/')
+  await expect(page.locator('[data-world-item]')).toHaveCount(3)
+
+  await page.getByRole('button', { name: '切换白板' }).click()
+  const menu = page.getByRole('menu', { name: '白板列表' })
+  await menu.getByLabel('新白板名称').fill('研究板')
+  await menu.getByRole('button', { name: '新建' }).click()
+  await expect(page.locator('[data-world-item]')).toHaveCount(0)
+
+  await page.getByRole('button', { name: '切换白板' }).click()
+  await page
+    .getByRole('menu', { name: '白板列表' })
+    .getByRole('button', { name: '我的白板' })
+    .click()
+  await expect(page.locator('[data-world-item]')).toHaveCount(3)
+  await page.mouse.click(900, 700)
+
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 320
+    canvas.height = 180
+    canvas.getContext('2d')!.fillRect(0, 0, 320, 180)
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (value) => (value ? resolve(value) : reject(new Error('canvas'))),
+        'image/png',
+      )
+    })
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([blob], 'race.png', { type: 'image/png' }))
+    document.body.dispatchEvent(
+      new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: transfer,
+      }),
+    )
+  })
+
+  await page.getByRole('button', { name: '切换白板' }).click()
+  await page
+    .getByRole('menu', { name: '白板列表' })
+    .getByRole('button', { name: '研究板' })
+    .click()
+  await expect(page.locator('[data-world-item]')).toHaveCount(0)
+
+  const notice = page
+    .getByRole('status')
+    .filter({ hasText: '并保存到「我的白板」' })
+  await expect(notice).toBeVisible()
+
+  await page.getByRole('button', { name: '切换白板' }).click()
+  await page
+    .getByRole('menu', { name: '白板列表' })
+    .getByRole('button', { name: '我的白板' })
+    .click()
+  await expect(page.locator('[data-world-item]')).toHaveCount(4)
+  await expect(
+    page.locator('[data-world-item]').filter({
+      has: page.locator('.atomic-image img'),
+    }),
+  ).toBeVisible()
+})

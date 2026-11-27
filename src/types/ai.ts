@@ -1,5 +1,7 @@
 export interface AIConfig {
   apiKey: string
+  /** Endpoint that the locally stored key was explicitly authorized for. */
+  apiKeyEndpoint?: string
   baseUrl: string
   model: string
   enableWormhole: boolean

@@ -11,7 +11,10 @@ export interface Card {
   tags: string[]
   createdAt: number
   updatedAt: number
+  serverUpdatedAt?: string
   isDeleted?: boolean
+  /** Permanent tombstone. Purged cards can never be restored or reimported. */
+  purged?: boolean
   /** Presentation blocks persisted with the card. */
   highlights?: CardHighlight[]
 }
@@ -27,6 +30,7 @@ export interface CardAttachment {
   dataUrl: string
   createdAt: number
   updatedAt: number
+  serverUpdatedAt?: string
   isDeleted?: boolean
 }
 
@@ -40,6 +44,7 @@ export interface BoardItem {
   color?: string
   zoneId?: string
   updatedAt?: number
+  serverUpdatedAt?: string
 }
 
 export type BoardZoneColor = 'amber' | 'sage' | 'sky' | 'rose'
@@ -51,6 +56,7 @@ export interface BoardZone {
   color: BoardZoneColor
   createdAt: number
   updatedAt: number
+  serverUpdatedAt?: string
   isDeleted?: boolean
 }
 
@@ -59,6 +65,7 @@ export interface Board {
   name: string
   createdAt: number
   updatedAt: number
+  serverUpdatedAt?: string
 }
 
 export interface Viewport {
@@ -74,6 +81,7 @@ export interface Connection {
   toCardId: string
   label?: string
   updatedAt?: number
+  serverUpdatedAt?: string
 }
 
 /** Presentation-only structure used by the phase-one card preview. */

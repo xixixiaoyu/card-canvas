@@ -19,6 +19,7 @@ import {
   outboxKey,
   parsePullCursor,
   pullCursorFilter,
+  pullCursorWithOverlap,
   remoteRecordToLocal,
   remoteTableName,
   remoteUpdatedAt,
@@ -28,6 +29,8 @@ import {
 import {
   queueFullWorkspaceSnapshot,
   queueRecordForSync,
+  reconcileOutbox,
+  clearSyncDeletionJournal,
   subscribeSyncOutbox,
   withSyncTrackingSuppressed,
 } from '../lib/sync/tracker'
@@ -35,7 +38,9 @@ import {
   SYNC_META_KEYS,
   SYNC_TABLES,
   tablePullCursorKey,
+  tableFullPullKey,
   type PullCursor,
+  type SyncConflict,
   type SyncMetaRecord,
   type SyncOutboxRecord,
   type SyncTableName,
@@ -57,6 +62,8 @@ const PUSH_DEBOUNCE_MS = 500
 const SYNC_RETRY_MS = 30_000
 const HEARTBEAT_MS = 60_000
 const PULL_PAGE_SIZE = 500
+const PULL_OVERLAP_MS = 5 * 60_000
+const FULL_RECONCILE_MS = 24 * 60 * 60_000
 
 function errorMessage(cause: unknown) {
   return cause instanceof Error ? cause.message : String(cause)
@@ -90,6 +97,8 @@ export const useSyncStore = defineStore('sync', () => {
   const pendingCount = ref(0)
   const lastSyncedAt = ref<number | null>(null)
   const error = ref<string | null>(null)
+  const conflicts = ref<SyncConflict[]>([])
+  const ownerId = ref<string | null>(null)
   const attachmentCloudMissing = ref(false)
   const zoneCloudMissing = ref(false)
 
@@ -134,6 +143,13 @@ export const useSyncStore = defineStore('sync', () => {
 
   async function refreshPendingCount() {
     pendingCount.value = await db.syncOutbox.count()
+  }
+
+  async function refreshConflicts() {
+    conflicts.value = await db.syncConflicts
+      .orderBy('detectedAt')
+      .reverse()
+      .toArray()
   }
 
   function markAttachmentCloudMissing(showWarning = true) {
@@ -213,7 +229,7 @@ export const useSyncStore = defineStore('sync', () => {
     return true
   }
 
-  async function clearPristineLocalWorkspace() {
+  async function clearLocalWorkspace() {
     await withSyncTrackingSuppressed(async () => {
       await db.transaction(
         'rw',
@@ -225,7 +241,9 @@ export const useSyncStore = defineStore('sync', () => {
           db.boardItems,
           db.connections,
           db.syncOutbox,
+          db.cardVersions,
           db.syncMeta,
+          db.syncConflicts,
         ],
         async () => {
           await Promise.all([
@@ -236,17 +254,38 @@ export const useSyncStore = defineStore('sync', () => {
             db.boardItems.clear(),
             db.connections.clear(),
             db.syncOutbox.clear(),
+            db.cardVersions.clear(),
             db.syncMeta.clear(),
+            db.syncConflicts.clear(),
           ])
         },
       )
     })
+    ownerId.value = null
+    clearSyncDeletionJournal()
+    pendingCount.value = 0
+    conflicts.value = []
+    lastSyncedAt.value = null
+  }
+
+  async function clearPristineLocalWorkspace() {
+    await clearLocalWorkspace()
     broadcastWorkspaceChange('all')
+  }
+
+  async function probeOwner() {
+    await db.open()
+    const stored = await readMeta(SYNC_META_KEYS.ownerId)
+    ownerId.value = typeof stored === 'string' ? stored : null
+    return ownerId.value
   }
 
   async function clearPullCursors() {
     await db.syncMeta.bulkDelete(
-      SYNC_TABLES.map((table) => tablePullCursorKey(table)),
+      SYNC_TABLES.flatMap((table) => [
+        tablePullCursorKey(table),
+        tableFullPullKey(table),
+      ]),
     )
   }
 
@@ -299,7 +338,10 @@ export const useSyncStore = defineStore('sync', () => {
     await db.transaction('rw', db.syncOutbox, async () => {
       for (const entry of entries) {
         const current = await db.syncOutbox.get(entry.key)
-        if (current?.updatedAt === entry.updatedAt) {
+        const unchanged = current?.changeId
+          ? current.changeId === entry.changeId
+          : current?.updatedAt === entry.updatedAt
+        if (unchanged) {
           await db.syncOutbox.delete(entry.key)
         }
       }
@@ -329,34 +371,70 @@ export const useSyncStore = defineStore('sync', () => {
           db.boardItems,
           db.connections,
           db.syncOutbox,
+          db.cardVersions,
         ],
         async () => {
           for (const entry of entries) {
             const remote = rowsById.get(entry.recordId)
             if (!remote) continue
             const current = await db.syncOutbox.get(entry.key)
-            if (current?.updatedAt !== entry.updatedAt) continue
+            const unchanged = current?.changeId
+              ? current.changeId === entry.changeId
+              : current?.updatedAt === entry.updatedAt
+            if (!unchanged) continue
             const updatedAt = remoteUpdatedAt(remote)
             if (!updatedAt) continue
+            const serverUpdatedAt =
+              typeof remote.server_updated_at === 'string'
+                ? remote.server_updated_at
+                : undefined
 
             if (table === 'boards') {
               const local = await db.boards.get(entry.recordId)
-              if (local) await db.boards.put({ ...local, updatedAt })
+              if (local) {
+                await db.boards.put({ ...local, updatedAt, serverUpdatedAt })
+              }
             } else if (table === 'boardZones') {
               const local = await db.boardZones.get(entry.recordId)
-              if (local) await db.boardZones.put({ ...local, updatedAt })
+              if (local) {
+                await db.boardZones.put({
+                  ...local,
+                  updatedAt,
+                  serverUpdatedAt,
+                })
+              }
             } else if (table === 'cards') {
               const local = await db.cards.get(entry.recordId)
-              if (local) await db.cards.put({ ...local, updatedAt })
+              if (local) {
+                await db.cards.put({ ...local, updatedAt, serverUpdatedAt })
+              }
             } else if (table === 'attachments') {
               const local = await db.attachments.get(entry.recordId)
-              if (local) await db.attachments.put({ ...local, updatedAt })
+              if (local) {
+                await db.attachments.put({
+                  ...local,
+                  updatedAt,
+                  serverUpdatedAt,
+                })
+              }
             } else if (table === 'boardItems') {
               const local = await db.boardItems.get(entry.recordId)
-              if (local) await db.boardItems.put({ ...local, updatedAt })
+              if (local) {
+                await db.boardItems.put({
+                  ...local,
+                  updatedAt,
+                  serverUpdatedAt,
+                })
+              }
             } else {
               const local = await db.connections.get(entry.recordId)
-              if (local) await db.connections.put({ ...local, updatedAt })
+              if (local) {
+                await db.connections.put({
+                  ...local,
+                  updatedAt,
+                  serverUpdatedAt,
+                })
+              }
             }
           }
         },
@@ -366,6 +444,133 @@ export const useSyncStore = defineStore('sync', () => {
 
   function isTombstoneEntry(entry: SyncOutboxRecord) {
     return entry.operation === 'delete' || entry.payload.isDeleted === true
+  }
+
+  async function fetchRemoteRow(
+    supabase: SupabaseClient,
+    table: SyncTableName,
+    userId: string,
+    recordId: string,
+  ) {
+    const { data, error } = await supabase
+      .from(remoteTableName(table))
+      .select('*')
+      .eq('user_id', userId)
+      .eq('id', recordId)
+      .limit(1)
+    if (error) throw new Error(error.message)
+    return (data?.[0] as RemoteRow | undefined) ?? null
+  }
+
+  async function recordConflict(
+    entry: SyncOutboxRecord,
+    remote: RemoteRow | null,
+  ) {
+    await db.syncConflicts.put({
+      key: entry.key,
+      table: entry.table,
+      recordId: entry.recordId,
+      local: plainRecord(entry),
+      remote: remote ? plainRecord(remote) : null,
+      detectedAt: Date.now(),
+    })
+    await refreshConflicts()
+  }
+
+  async function writeRemoteEntry(
+    supabase: SupabaseClient,
+    userId: string,
+    entry: SyncOutboxRecord,
+    omitZone = false,
+  ) {
+    const row = localRecordToRemote(entry, userId, syncClientId)
+    if (omitZone && entry.table === 'boardItems') {
+      delete (row as Record<string, unknown>).zone_id
+    }
+
+    const table = supabase.from(remoteTableName(entry.table)) as any
+    if (entry.baseServerUpdatedAt) {
+      return table
+        .update(row)
+        .eq('user_id', userId)
+        .eq('id', entry.recordId)
+        .eq('server_updated_at', entry.baseServerUpdatedAt)
+        .select('*')
+    }
+    return table.insert(row).select('*')
+  }
+
+  async function pushEntry(
+    supabase: SupabaseClient,
+    userId: string,
+    entry: SyncOutboxRecord,
+  ) {
+    let result = await writeRemoteEntry(supabase, userId, entry)
+    let usedZoneMembershipFallback = false
+
+    if (
+      result.error &&
+      entry.table === 'boardItems' &&
+      isMissingRemoteColumn(result.error, 'zone_id')
+    ) {
+      console.warn(
+        '[card-canvas] board_items.zone_id is not installed; syncing positions without zone membership',
+      )
+      markZoneMembershipMissing()
+      usedZoneMembershipFallback = true
+      result = await writeRemoteEntry(supabase, userId, entry, true)
+    }
+
+    if (result.error) {
+      if (entry.table === 'attachments' && isMissingRemoteTable(result.error)) {
+        markAttachmentCloudMissing()
+        return { skipped: true, usedZoneMembershipFallback }
+      }
+      if (entry.table === 'boardZones' && isMissingRemoteTable(result.error)) {
+        markZoneCloudMissing()
+        return { skipped: true, usedZoneMembershipFallback }
+      }
+      if (
+        entry.table === 'cards' &&
+        isMissingRemoteColumn(result.error, 'purged')
+      ) {
+        throw new Error(
+          'Supabase cards.purged 尚未安装，永久删除标记仍保存在本机。请执行最新 schema.sql。',
+        )
+      }
+      if (result.error.code !== '23505') {
+        throw new Error(result.error.message)
+      }
+    }
+
+    const pushedRows = (result.data ?? []) as RemoteRow[]
+    if (pushedRows.length) {
+      await acknowledgeServerRevisions(entry.table, [entry], pushedRows)
+      await removePushedEntries([entry])
+      await db.syncConflicts.delete(entry.key)
+      if (entry.table === 'attachments') markAttachmentCloudReady()
+      if (entry.table === 'boardZones') markZoneCloudReady()
+      if (entry.table === 'boardItems' && !usedZoneMembershipFallback) {
+        markZoneMembershipReady()
+      }
+      return { skipped: false, usedZoneMembershipFallback }
+    }
+
+    const remote = await fetchRemoteRow(
+      supabase,
+      entry.table,
+      userId,
+      entry.recordId,
+    )
+    if (!remote && entry.operation === 'delete') {
+      await removePushedEntries([entry])
+      return { skipped: false, usedZoneMembershipFallback }
+    }
+
+    await recordConflict(entry, remote)
+    throw new Error(
+      '检测到跨设备同步冲突。本机修改已保留，请在云端账号菜单中处理。',
+    )
   }
 
   async function pushOutbox(
@@ -380,70 +585,92 @@ export const useSyncStore = defineStore('sync', () => {
     if (!entries.length) return
 
     for (const table of SYNC_TABLES) {
-      const batch = entries.filter((entry) => entry.table === table)
-      if (!batch.length) continue
-
-      const rows = batch.map((entry) =>
-        localRecordToRemote(entry, userId, syncClientId),
-      )
-      let { data: pushedRows, error: pushError } = await supabase
-        .from(remoteTableName(table))
-        .upsert(rows, { onConflict: 'user_id,id' })
-        .select('id,server_updated_at')
-      let usedZoneMembershipFallback = false
-
-      if (
-        pushError &&
-        table === 'boardItems' &&
-        isMissingRemoteColumn(pushError, 'zone_id')
-      ) {
-        console.warn(
-          '[card-canvas] board_items.zone_id is not installed; syncing positions without zone membership',
-        )
-        markZoneMembershipMissing()
-        usedZoneMembershipFallback = true
-        const rowsWithoutZone = rows.map((row) => {
-          const copy = { ...row }
-          delete (copy as Record<string, unknown>).zone_id
-          return copy
-        })
-        const retry = await supabase
-          .from(remoteTableName(table))
-          .upsert(rowsWithoutZone, { onConflict: 'user_id,id' })
-          .select('id,server_updated_at')
-        pushedRows = retry.data
-        pushError = retry.error
-      }
-
-      if (pushError) {
-        if (table === 'attachments' && isMissingRemoteTable(pushError)) {
-          console.warn(
-            '[card-canvas] Attachment table is not installed; keeping image uploads pending',
-          )
-          markAttachmentCloudMissing()
-          continue
-        }
-        if (table === 'boardZones' && isMissingRemoteTable(pushError)) {
-          console.warn(
-            '[card-canvas] Zone table is not installed; keeping zone changes pending',
-          )
-          markZoneCloudMissing()
-          continue
-        }
-        throw new Error(pushError.message)
-      }
-      await acknowledgeServerRevisions(
-        table,
-        batch,
-        (pushedRows ?? []) as RemoteRow[],
-      )
-      await removePushedEntries(batch)
-      if (table === 'attachments') markAttachmentCloudReady()
-      if (table === 'boardZones') markZoneCloudReady()
-      if (table === 'boardItems' && !usedZoneMembershipFallback) {
-        markZoneMembershipReady()
+      for (const entry of entries.filter((item) => item.table === table)) {
+        if (await db.syncConflicts.get(entry.key)) continue
+        await pushEntry(supabase, userId, entry)
       }
     }
+  }
+
+  async function removeLocalConflictRecord(
+    table: SyncTableName,
+    recordId: string,
+  ) {
+    if (table === 'boards') await db.boards.delete(recordId)
+    else if (table === 'boardZones') await db.boardZones.delete(recordId)
+    else if (table === 'cards') {
+      const local = await db.cards.get(recordId)
+      if (local) {
+        await db.cards.put({
+          id: local.id,
+          title: '',
+          content: '',
+          tags: [],
+          createdAt: local.createdAt,
+          updatedAt: Date.now(),
+          isDeleted: true,
+          purged: true,
+        })
+      }
+    } else if (table === 'attachments') {
+      await db.attachments.delete(recordId)
+    } else if (table === 'boardItems') {
+      await db.boardItems.delete(recordId)
+    } else {
+      await db.connections.delete(recordId)
+    }
+  }
+
+  async function resolveConflict(
+    key: string,
+    strategy: 'local' | 'remote',
+  ): Promise<boolean> {
+    if (!activeUserId) return false
+    const conflict = await db.syncConflicts.get(key)
+    if (!conflict) return false
+
+    if (strategy === 'remote') {
+      await db.syncOutbox.delete(conflict.key)
+      await db.syncConflicts.delete(conflict.key)
+      if (conflict.remote) {
+        await applyRemoteRows(conflict.table, [conflict.remote], {
+          force: true,
+        })
+      } else {
+        await removeLocalConflictRecord(conflict.table, conflict.recordId)
+      }
+    } else {
+      const remoteTime =
+        conflict.remote && typeof conflict.remote.server_updated_at === 'string'
+          ? conflict.remote.server_updated_at
+          : undefined
+      await db.syncOutbox.put({
+        ...conflict.local,
+        payload:
+          conflict.table === 'cards' &&
+          conflict.local.operation !== 'delete' &&
+          conflict.local.payload.purged !== true
+            ? { ...conflict.local.payload, purged: false }
+            : conflict.local.payload,
+        baseServerUpdatedAt: remoteTime,
+        changeId: `change-${crypto.randomUUID()}`,
+        updatedAt: Date.now(),
+      })
+      await db.syncConflicts.delete(conflict.key)
+    }
+
+    await refreshConflicts()
+    await broadcastResolvedWorkspace()
+    if (strategy === 'local') await synchronize()
+    return true
+  }
+
+  async function broadcastResolvedWorkspace() {
+    broadcastWorkspaceChange('all')
+    await useWorkspaceStore().loadBoards()
+    const boardStore = useBoardStore()
+    await boardStore.refresh()
+    boardStore.clearHistory()
   }
 
   async function shouldApplyRemote(table: SyncTableName, row: RemoteRow) {
@@ -469,7 +696,15 @@ export const useSyncStore = defineStore('sync', () => {
     return true
   }
 
-  async function applyRemoteRows(table: SyncTableName, rows: RemoteRow[]) {
+  async function applyRemoteRows(
+    table: SyncTableName,
+    rows: RemoteRow[],
+    options: {
+      force?: boolean
+      cursor?: PullCursor | null
+      fullPullAt?: number
+    } = {},
+  ) {
     if (!rows.length) return false
     let changed = false
     const cardsToRetombstone: Card[] = []
@@ -485,10 +720,14 @@ export const useSyncStore = defineStore('sync', () => {
           db.boardItems,
           db.connections,
           db.syncOutbox,
+          db.cardVersions,
+          db.syncMeta,
         ],
         async () => {
           for (const row of rows) {
-            if (!(await shouldApplyRemote(table, row))) continue
+            if (!options.force && !(await shouldApplyRemote(table, row))) {
+              continue
+            }
 
             const recordId = String(row.id)
             if (isRemoteTombstone(row)) {
@@ -512,13 +751,29 @@ export const useSyncStore = defineStore('sync', () => {
                 )
                 clearViewport(recordId)
               } else if (table === 'cards') {
-                const local = await db.cards.get(recordId)
-                if (local) {
-                  await db.cards.put({
-                    ...plainRecord(local),
-                    isDeleted: true,
-                    updatedAt: remoteUpdatedAt(row),
-                  })
+                const remote = remoteRecordToLocal('cards', row) as Card
+                await db.cards.put(remote)
+                if (remote.purged) {
+                  await db.attachments.where('cardId').equals(recordId).delete()
+                  await db.boardItems.where('cardId').equals(recordId).delete()
+                  const [outgoing, incoming] = await Promise.all([
+                    db.connections
+                      .where('fromCardId')
+                      .equals(recordId)
+                      .toArray(),
+                    db.connections.where('toCardId').equals(recordId).toArray(),
+                  ])
+                  await db.connections.bulkDelete([
+                    ...new Set(
+                      [...outgoing, ...incoming].map(
+                        (connection) => connection.id,
+                      ),
+                    ),
+                  ])
+                  await db.cardVersions
+                    .where('cardId')
+                    .equals(recordId)
+                    .delete()
                 }
               } else if (table === 'boardZones') {
                 await db.boardZones.delete(recordId)
@@ -549,6 +804,19 @@ export const useSyncStore = defineStore('sync', () => {
             }
             changed = true
           }
+
+          if (options.cursor) {
+            await db.syncMeta.put({
+              key: tablePullCursorKey(table),
+              value: JSON.stringify(options.cursor),
+            })
+          }
+          if (options.fullPullAt) {
+            await db.syncMeta.put({
+              key: tableFullPullKey(table),
+              value: options.fullPullAt,
+            })
+          }
         },
       )
     })
@@ -578,9 +846,14 @@ export const useSyncStore = defineStore('sync', () => {
         const cursor = parsePullCursor(
           typeof storedCursor === 'string' ? storedCursor : null,
         )
+        const storedFullPullAt = await readMeta(tableFullPullKey(table))
+        const fullPullDue =
+          typeof storedFullPullAt !== 'number' ||
+          Date.now() - storedFullPullAt >= FULL_RECONCILE_MS
         const pageSize = table === 'attachments' ? 20 : PULL_PAGE_SIZE
-        let offset = 0
-        let nextCursor: PullCursor | null = null
+        let pageCursor = fullPullDue
+          ? null
+          : pullCursorWithOverlap(cursor, PULL_OVERLAP_MS)
 
         while (true) {
           let query = supabase
@@ -588,12 +861,12 @@ export const useSyncStore = defineStore('sync', () => {
             .select('*')
             .eq('user_id', userId)
 
-          if (cursor) query = query.or(pullCursorFilter(cursor))
+          if (pageCursor) query = query.or(pullCursorFilter(pageCursor))
 
           const { data, error: pullError } = await query
             .order('server_updated_at', { ascending: true })
             .order('id', { ascending: true })
-            .range(offset, offset + pageSize - 1)
+            .limit(pageSize)
           if (pullError) {
             if (table === 'attachments' && isMissingRemoteTable(pullError)) {
               console.warn(
@@ -616,14 +889,23 @@ export const useSyncStore = defineStore('sync', () => {
 
           const rows = (data ?? []) as RemoteRow[]
           if (!isCurrent()) return changed
-          changed = (await applyRemoteRows(table, rows)) || changed
-          nextCursor = latestRemoteServerCursor(rows) ?? nextCursor
-          if (rows.length < pageSize) break
-          offset += rows.length
-        }
-
-        if (nextCursor) {
-          await writeMeta(cursorKey, JSON.stringify(nextCursor))
+          const rowsCursor = latestRemoteServerCursor(rows)
+          const finished = rows.length < pageSize
+          changed =
+            (await applyRemoteRows(table, rows, {
+              cursor: rowsCursor,
+              fullPullAt: finished ? Date.now() : undefined,
+            })) || changed
+          if (finished) {
+            if (!rows.length) {
+              await writeMeta(tableFullPullKey(table), Date.now())
+            }
+            break
+          }
+          if (!rowsCursor) {
+            throw new Error(`无法读取 ${table} 的同步分页游标。`)
+          }
+          pageCursor = rowsCursor
         }
       }
       if (
@@ -679,6 +961,8 @@ export const useSyncStore = defineStore('sync', () => {
         const supabase = await getSupabaseClient()
         if (!supabase) return
         if (!isCurrentRun()) return
+        await reconcileOutbox()
+        if (!isCurrentRun()) return
         if (pendingRemoteDemoCleanupUserId === userId) {
           await removeRemoteDemoData(supabase, userId)
           if (!isCurrentRun()) return
@@ -706,6 +990,12 @@ export const useSyncStore = defineStore('sync', () => {
         if (pullError) throw pullError
         if (!isCurrentRun()) return
         await refreshPendingCount()
+        await refreshConflicts()
+        if (conflicts.value.length) {
+          throw new Error(
+            '仍有未处理的跨设备同步冲突，请在云端账号菜单中处理。',
+          )
+        }
         lastSyncedAt.value = Date.now()
         phase.value = 'synced'
         succeeded = true
@@ -818,11 +1108,13 @@ export const useSyncStore = defineStore('sync', () => {
     return (async () => {
       try {
         await db.open()
+        await refreshConflicts()
         if (!isCurrentStart()) return
-        const ownerId = await readMeta(SYNC_META_KEYS.ownerId)
+        const storedOwnerId = await readMeta(SYNC_META_KEYS.ownerId)
+        ownerId.value = typeof storedOwnerId === 'string' ? storedOwnerId : null
         if (!isCurrentStart()) return
         let pristineClaim = false
-        if (!ownerId) {
+        if (!storedOwnerId) {
           pristineClaim = await hasPristineLocalWorkspace()
           if (!isCurrentStart()) return
           if (pristineClaim) await clearPristineLocalWorkspace()
@@ -830,7 +1122,7 @@ export const useSyncStore = defineStore('sync', () => {
           await clearPullCursors()
           if (!isCurrentStart()) return
           await writeMeta(SYNC_META_KEYS.ownerId, userId)
-        } else if (ownerId !== userId) {
+        } else if (storedOwnerId !== userId) {
           phase.value = 'locked'
           error.value =
             '本机数据已绑定另一个云端账号，为避免数据混用已暂停同步。'
@@ -844,7 +1136,9 @@ export const useSyncStore = defineStore('sync', () => {
           await useBoardStore().refresh()
           if (!isCurrentStart()) return
         }
-        if (!ownerId && !pristineClaim) await queueFullWorkspaceSnapshot()
+        if (!storedOwnerId && !pristineClaim) {
+          await queueFullWorkspaceSnapshot()
+        }
         if (!isCurrentStart()) return
 
         pendingRemoteDemoCleanupUserId = userId
@@ -857,6 +1151,7 @@ export const useSyncStore = defineStore('sync', () => {
         heartbeatTimer = setInterval(() => void synchronize(), HEARTBEAT_MS)
 
         await refreshPendingCount()
+        await refreshConflicts()
         if (!isCurrentStart()) return
         await subscribeRealtime(userId)
         if (!isCurrentStart()) return
@@ -929,6 +1224,7 @@ export const useSyncStore = defineStore('sync', () => {
     zoneMembershipColumnMissing = false
     phase.value = 'idle'
     error.value = null
+    conflicts.value = []
   }
 
   return {
@@ -936,6 +1232,8 @@ export const useSyncStore = defineStore('sync', () => {
     pendingCount,
     lastSyncedAt,
     error,
+    conflicts,
+    ownerId,
     attachmentCloudMissing,
     zoneCloudMissing,
     isActive,
@@ -945,5 +1243,9 @@ export const useSyncStore = defineStore('sync', () => {
     stop,
     synchronize,
     refreshPendingCount,
+    refreshConflicts,
+    resolveConflict,
+    probeOwner,
+    clearLocalWorkspace,
   }
 })

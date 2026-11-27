@@ -24,7 +24,11 @@ export const useAIStore = defineStore('ai', () => {
   )
 
   function save(next: AIConfig) {
-    config.value = saveAIConfig(normalizeAIConfig(next))
+    config.value = saveAIConfig(
+      normalizeAIConfig(next),
+      undefined,
+      config.value,
+    )
     return config.value
   }
 

@@ -9,6 +9,7 @@ import type {
   CardVersion,
   Connection,
 } from '../types'
+import { isRecordId, parseCardHighlights } from './record-validation'
 import { normalizeTags } from './tags'
 
 const DEFAULT_CARD_WIDTH = 420
@@ -70,6 +71,12 @@ function importCard(
   existing: Card | undefined,
   mode: BackupImportMode,
 ) {
+  if (incoming.purged) {
+    return !existing?.purged || incoming.updatedAt > existing.updatedAt
+  }
+  if (existing?.purged) {
+    return false
+  }
   if (!existing || mode === 'overwrite') return true
   if (existing.isDeleted && !incoming.isDeleted) return false
   return incoming.updatedAt > existing.updatedAt
@@ -87,53 +94,70 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+function serverTimestamp(value: unknown) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value))
+    ? value
+    : undefined
+}
+
+function requireRecordId(value: unknown, message: string) {
+  if (!isRecordId(value)) throw new Error(message)
+  return value
+}
+
 function parseCard(value: unknown): Card {
   if (!isRecord(value)) throw new Error('备份中的卡片格式无效')
-  if (!isString(value.id)) throw new Error('备份中的卡片缺少 id')
+  const id = requireRecordId(value.id, '备份中的卡片 id 无效')
   if (typeof value.title !== 'string') throw new Error('备份中的卡片缺少标题')
   if (typeof value.content !== 'string') throw new Error('备份中的卡片缺少正文')
 
   const now = Date.now()
+  const purged = value.purged === true
+  const deleted = purged || value.isDeleted === true
 
   return {
-    id: value.id,
-    title: value.title,
-    content: value.content,
-    tags: Array.isArray(value.tags)
-      ? normalizeTags(value.tags.filter(isString))
-      : [],
+    id,
+    title: purged ? '' : value.title,
+    content: purged ? '' : value.content,
+    tags:
+      !purged && Array.isArray(value.tags)
+        ? normalizeTags(value.tags.filter(isString))
+        : [],
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : now,
     updatedAt: isFiniteNumber(value.updatedAt)
       ? value.updatedAt
       : isFiniteNumber(value.createdAt)
         ? value.createdAt
         : 0,
-    isDeleted: value.isDeleted === true ? true : undefined,
-    highlights: Array.isArray(value.highlights)
-      ? (value.highlights as Card['highlights'])
-      : undefined,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
+    isDeleted: deleted ? true : undefined,
+    purged: purged ? true : undefined,
+    highlights: purged
+      ? undefined
+      : parseCardHighlights(value.highlights, true),
   }
 }
 
 function parseBoardItem(value: unknown): BoardItem {
   if (!isRecord(value)) throw new Error('备份中的投影格式无效')
-  if (!isString(value.id)) throw new Error('备份中的投影缺少 id')
-  if (!isString(value.cardId)) throw new Error('备份中的投影缺少 cardId')
-  if (!isString(value.boardId)) throw new Error('备份中的投影缺少 boardId')
+  const id = requireRecordId(value.id, '备份中的投影 id 无效')
+  const cardId = requireRecordId(value.cardId, '备份中的投影 cardId 无效')
+  const boardId = requireRecordId(value.boardId, '备份中的投影 boardId 无效')
   if (!isFiniteNumber(value.x) || !isFiniteNumber(value.y)) {
     throw new Error('备份中的投影坐标无效')
   }
 
   return {
-    id: value.id,
-    cardId: value.cardId,
-    boardId: value.boardId,
+    id,
+    cardId,
+    boardId,
     x: value.x,
     y: value.y,
     width: isFiniteNumber(value.width) ? value.width : undefined,
     color: typeof value.color === 'string' ? value.color : undefined,
-    zoneId: isString(value.zoneId) ? value.zoneId : undefined,
+    zoneId: isRecordId(value.zoneId) ? value.zoneId : undefined,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : undefined,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
   }
 }
 
@@ -147,9 +171,8 @@ const BOARD_ZONE_COLORS: BoardZoneColor[] = ['amber', 'sage', 'sky', 'rose']
 
 function parseBoardZone(value: unknown): BoardZone {
   if (!isRecord(value)) throw new Error('备份中的区域格式无效')
-  if (!isString(value.id) || !isString(value.boardId)) {
-    throw new Error('备份中的区域缺少 id')
-  }
+  const id = requireRecordId(value.id, '备份中的区域 id 无效')
+  const boardId = requireRecordId(value.boardId, '备份中的区域 boardId 无效')
 
   const now = Date.now()
   const color = BOARD_ZONE_COLORS.includes(value.color as BoardZoneColor)
@@ -157,8 +180,8 @@ function parseBoardZone(value: unknown): BoardZone {
     : 'amber'
 
   return {
-    id: value.id,
-    boardId: value.boardId,
+    id,
+    boardId,
     title:
       typeof value.title === 'string' && value.title.trim()
         ? value.title.trim()
@@ -170,19 +193,20 @@ function parseBoardZone(value: unknown): BoardZone {
       : isFiniteNumber(value.createdAt)
         ? value.createdAt
         : 0,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
     isDeleted: value.isDeleted === true ? true : undefined,
   }
 }
 
 function parseBoard(value: unknown): Board {
   if (!isRecord(value)) throw new Error('备份中的白板格式无效')
-  if (!isString(value.id)) throw new Error('备份中的白板缺少 id')
+  const id = requireRecordId(value.id, '备份中的白板 id 无效')
   if (typeof value.name !== 'string') throw new Error('备份中的白板缺少名称')
 
   const now = Date.now()
 
   return {
-    id: value.id,
+    id,
     name: value.name.trim() || '未命名白板',
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : now,
     updatedAt: isFiniteNumber(value.updatedAt)
@@ -190,32 +214,32 @@ function parseBoard(value: unknown): Board {
       : isFiniteNumber(value.createdAt)
         ? value.createdAt
         : 0,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
   }
 }
 
 function parseConnection(value: unknown): Connection {
   if (!isRecord(value)) throw new Error('备份中的连线格式无效')
-  if (!isString(value.id)) throw new Error('备份中的连线缺少 id')
-  if (!isString(value.boardId)) throw new Error('备份中的连线缺少 boardId')
-  if (!isString(value.fromCardId) || !isString(value.toCardId)) {
-    throw new Error('备份中的连线端点无效')
-  }
+  const id = requireRecordId(value.id, '备份中的连线 id 无效')
+  const boardId = requireRecordId(value.boardId, '备份中的连线 boardId 无效')
+  const fromCardId = requireRecordId(value.fromCardId, '备份中的连线起点无效')
+  const toCardId = requireRecordId(value.toCardId, '备份中的连线终点无效')
 
   return {
-    id: value.id,
-    boardId: value.boardId,
-    fromCardId: value.fromCardId,
-    toCardId: value.toCardId,
+    id,
+    boardId,
+    fromCardId,
+    toCardId,
     label: typeof value.label === 'string' ? value.label : undefined,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : undefined,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
   }
 }
 
 function parseCardVersion(value: unknown): CardVersion {
   if (!isRecord(value)) throw new Error('备份中的历史版本格式无效')
-  if (!isString(value.id) || !isString(value.cardId)) {
-    throw new Error('备份中的历史版本缺少 id')
-  }
+  const id = requireRecordId(value.id, '备份中的历史版本 id 无效')
+  const cardId = requireRecordId(value.cardId, '备份中的历史版本 cardId 无效')
   if (typeof value.title !== 'string' || typeof value.content !== 'string') {
     throw new Error('备份中的历史版本内容无效')
   }
@@ -224,25 +248,22 @@ function parseCardVersion(value: unknown): CardVersion {
   }
 
   return {
-    id: value.id,
-    cardId: value.cardId,
+    id,
+    cardId,
     title: value.title,
     content: value.content,
     tags: Array.isArray(value.tags)
       ? normalizeTags(value.tags.filter(isString))
       : [],
-    highlights: Array.isArray(value.highlights)
-      ? (value.highlights as CardVersion['highlights'])
-      : undefined,
+    highlights: parseCardHighlights(value.highlights, true),
     snapshotAt: value.snapshotAt,
   }
 }
 
 function parseAttachment(value: unknown): CardAttachment {
   if (!isRecord(value)) throw new Error('备份中的图片附件格式无效')
-  if (!isString(value.id) || !isString(value.cardId)) {
-    throw new Error('备份中的图片附件缺少 id')
-  }
+  const id = requireRecordId(value.id, '备份中的图片附件 id 无效')
+  const cardId = requireRecordId(value.cardId, '备份中的图片附件 cardId 无效')
   if (
     typeof value.fileName !== 'string' ||
     typeof value.mimeType !== 'string' ||
@@ -267,8 +288,8 @@ function parseAttachment(value: unknown): CardAttachment {
   }
 
   return {
-    id: value.id,
-    cardId: value.cardId,
+    id,
+    cardId,
     fileName: value.fileName,
     mimeType: value.mimeType,
     size: value.size,
@@ -277,6 +298,7 @@ function parseAttachment(value: unknown): CardAttachment {
     dataUrl: value.dataUrl,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
+    serverUpdatedAt: serverTimestamp(value.serverUpdatedAt),
     isDeleted: value.isDeleted === true ? true : undefined,
   }
 }
@@ -429,6 +451,24 @@ export async function importBackupText(
       skipped.cards += cards.length - acceptedCards.length
       if (acceptedCards.length) await db.cards.bulkPut(acceptedCards)
 
+      const purgedCardIds = acceptedCards
+        .filter((card) => card.purged)
+        .map((card) => card.id)
+      for (const cardId of purgedCardIds) {
+        await db.attachments.where('cardId').equals(cardId).delete()
+        await db.boardItems.where('cardId').equals(cardId).delete()
+        await db.cardVersions.where('cardId').equals(cardId).delete()
+        const [outgoing, incoming] = await Promise.all([
+          db.connections.where('fromCardId').equals(cardId).toArray(),
+          db.connections.where('toCardId').equals(cardId).toArray(),
+        ])
+        await db.connections.bulkDelete([
+          ...new Set(
+            [...outgoing, ...incoming].map((connection) => connection.id),
+          ),
+        ])
+      }
+
       const storedCards = await db.cards.toArray()
       const storedCardsById = new Map(
         storedCards.map((card) => [card.id, card]),
@@ -493,6 +533,7 @@ export async function importBackupText(
       const acceptedVersions = cardVersions.filter(
         (version) =>
           storedCardsById.has(version.cardId) &&
+          !storedCardsById.get(version.cardId)?.purged &&
           (mode === 'overwrite' || !versionsById.has(version.id)),
       )
       skipped.cardVersions += cardVersions.length - acceptedVersions.length
@@ -508,6 +549,7 @@ export async function importBackupText(
       const acceptedAttachments = attachments.filter(
         (attachment) =>
           storedCardsById.has(attachment.cardId) &&
+          !storedCardsById.get(attachment.cardId)?.purged &&
           newerImport(attachment, attachmentsById.get(attachment.id), mode),
       )
       skipped.attachments += attachments.length - acceptedAttachments.length

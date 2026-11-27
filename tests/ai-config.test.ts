@@ -20,6 +20,7 @@ describe('AI configuration', () => {
       }),
     ).toEqual({
       apiKey: 'key-123',
+      apiKeyEndpoint: '/api/deepseek',
       baseUrl: '/api/deepseek',
       model: 'deepseek-flash',
       enableWormhole: false,
@@ -37,6 +38,7 @@ describe('AI configuration', () => {
     })
 
     expect(saved.apiKey).toBe('local-key')
+    expect(saved.apiKeyEndpoint).toBe('https://example.com/v1/chat/completions')
     expect(loadAIConfig().baseUrl).toBe(
       'https://example.com/v1/chat/completions',
     )
@@ -64,5 +66,55 @@ describe('AI configuration', () => {
         model: 'deepseek-chat',
       }).model,
     ).toBe('deepseek-chat')
+  })
+
+  it('binds a stored key to its endpoint and clears it when the endpoint changes', () => {
+    const original = saveAIConfig({
+      ...DEFAULT_AI_CONFIG,
+      apiKey: 'bound-key',
+      baseUrl: 'https://first.example/v1/chat/completions',
+    })
+    expect(loadAIConfig().apiKey).toBe('bound-key')
+
+    const changed = saveAIConfig(
+      {
+        ...original,
+        baseUrl: 'https://second.example/v1/chat/completions',
+      },
+      undefined,
+      original,
+    )
+    expect(changed.apiKey).toBe('')
+    expect(changed.apiKeyEndpoint).toBeUndefined()
+  })
+
+  it('clears legacy custom-endpoint keys that have no credential scope', () => {
+    localStorage.setItem(
+      AI_CONFIG_STORAGE_KEY,
+      JSON.stringify({
+        apiKey: 'legacy-custom-key',
+        baseUrl: 'https://custom.example/v1/chat/completions',
+        model: 'custom-model',
+      }),
+    )
+
+    const loaded = loadAIConfig()
+    expect(loaded.apiKey).toBe('')
+    expect(loaded.baseUrl).toBe('https://custom.example/v1/chat/completions')
+  })
+
+  it('only permits HTTPS or local HTTP development endpoints', () => {
+    expect(
+      normalizeAIConfig({
+        apiKey: 'key',
+        baseUrl: 'http://example.com/v1/chat/completions',
+      }).baseUrl,
+    ).toBe('/api/deepseek')
+    expect(
+      normalizeAIConfig({
+        apiKey: 'key',
+        baseUrl: 'http://localhost:4000/v1/chat/completions',
+      }).baseUrl,
+    ).toBe('http://localhost:4000/v1/chat/completions')
   })
 })

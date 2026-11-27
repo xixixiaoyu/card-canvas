@@ -12,6 +12,7 @@ import type {
   SyncOutboxRecord,
   SyncTableName,
 } from './types'
+import { parseCardHighlights } from '../record-validation'
 
 export type RemoteRow = Record<string, unknown>
 
@@ -50,6 +51,9 @@ export function localRecordToRemote(
 ) {
   const source = entry.payload
   const deleted = entry.operation === 'delete' || source.isDeleted === true
+  const purged =
+    entry.table === 'cards' &&
+    (entry.operation === 'delete' || source.purged === true)
   const common = {
     id: entry.recordId,
     user_id: userId,
@@ -73,23 +77,30 @@ export function localRecordToRemote(
         color: deleted ? 'amber' : stringOr(source.color, 'amber'),
         created_at: numberOr(source.createdAt, entry.updatedAt),
       }
-    case 'cards':
+    case 'cards': {
+      const explicitlyLive = source.purged === false
       return {
         ...common,
-        title: deleted ? '' : stringOr(source.title),
-        content: deleted ? '' : stringOr(source.content),
+        title: purged ? '' : stringOr(source.title),
+        content: purged ? '' : stringOr(source.content),
         tags:
-          !deleted && Array.isArray(source.tags)
+          !purged && Array.isArray(source.tags)
             ? source.tags.filter(
                 (tag): tag is string => typeof tag === 'string',
               )
             : [],
         highlights:
-          !deleted && Array.isArray(source.highlights)
+          !purged && Array.isArray(source.highlights)
             ? source.highlights
             : null,
+        ...(purged
+          ? { purged: true }
+          : explicitlyLive
+            ? { purged: false }
+            : {}),
         created_at: numberOr(source.createdAt, entry.updatedAt),
       }
+    }
     case 'attachments':
       return {
         ...common,
@@ -133,6 +144,10 @@ export function remoteRecordToLocal(
   row: RemoteRow,
 ): Board | BoardZone | Card | CardAttachment | BoardItem | Connection {
   const updatedAt = remoteUpdatedAt(row)
+  const serverUpdatedAt =
+    typeof row.server_updated_at === 'string'
+      ? row.server_updated_at
+      : undefined
 
   switch (table) {
     case 'boards':
@@ -141,6 +156,7 @@ export function remoteRecordToLocal(
         name: stringOr(row.name, '未命名白板'),
         createdAt: numberOr(row.created_at, updatedAt),
         updatedAt,
+        serverUpdatedAt,
       }
     case 'boardZones':
       return {
@@ -152,6 +168,7 @@ export function remoteRecordToLocal(
           : 'amber',
         createdAt: numberOr(row.created_at, updatedAt),
         updatedAt,
+        serverUpdatedAt,
         isDeleted: row.is_deleted === true ? true : undefined,
       }
     case 'cards':
@@ -164,10 +181,10 @@ export function remoteRecordToLocal(
           : [],
         createdAt: numberOr(row.created_at, updatedAt),
         updatedAt,
+        serverUpdatedAt,
         isDeleted: row.is_deleted === true ? true : undefined,
-        highlights: Array.isArray(row.highlights)
-          ? (row.highlights as Card['highlights'])
-          : undefined,
+        purged: row.purged === true ? true : undefined,
+        highlights: parseCardHighlights(row.highlights),
       }
     case 'attachments':
       return {
@@ -181,6 +198,7 @@ export function remoteRecordToLocal(
         dataUrl: stringOr(row.data_url),
         createdAt: numberOr(row.created_at, updatedAt),
         updatedAt,
+        serverUpdatedAt,
         isDeleted: row.is_deleted === true ? true : undefined,
       }
     case 'boardItems':
@@ -197,6 +215,7 @@ export function remoteRecordToLocal(
             ? row.zone_id
             : undefined,
         updatedAt,
+        serverUpdatedAt,
       }
     case 'connections':
       return {
@@ -206,6 +225,7 @@ export function remoteRecordToLocal(
         toCardId: stringOr(row.to_card_id),
         label: typeof row.label === 'string' ? row.label : undefined,
         updatedAt,
+        serverUpdatedAt,
       }
   }
 }
@@ -251,7 +271,10 @@ export function latestRemoteServerCursor(rows: RemoteRow[]): PullCursor | null {
 }
 
 export function pullCursorFilter(cursor: PullCursor) {
-  return `server_updated_at.gt.${cursor.updatedAt},and(server_updated_at.eq.${cursor.updatedAt},id.gt.${cursor.id})`
+  const id = /^[A-Za-z0-9_-]+$/u.test(cursor.id)
+    ? cursor.id
+    : `"${cursor.id.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  return `server_updated_at.gt.${cursor.updatedAt},and(server_updated_at.eq.${cursor.updatedAt},id.gt.${id})`
 }
 
 export function parsePullCursor(value: string | null): PullCursor | null {
@@ -259,14 +282,34 @@ export function parsePullCursor(value: string | null): PullCursor | null {
 
   try {
     const parsed = JSON.parse(value) as Partial<PullCursor>
-    if (typeof parsed.updatedAt === 'string' && typeof parsed.id === 'string') {
+    if (
+      typeof parsed.updatedAt === 'string' &&
+      Number.isFinite(Date.parse(parsed.updatedAt)) &&
+      typeof parsed.id === 'string' &&
+      parsed.id.length <= 512
+    ) {
       return { updatedAt: parsed.updatedAt, id: parsed.id }
     }
   } catch {
     // Migrate the timestamp-only cursor written by versions before v1.4.8.
   }
 
-  return { updatedAt: value, id: '' }
+  return Number.isFinite(Date.parse(value))
+    ? { updatedAt: value, id: '' }
+    : null
+}
+
+export function pullCursorWithOverlap(
+  cursor: PullCursor | null,
+  overlapMs: number,
+): PullCursor | null {
+  if (!cursor) return null
+  const time = Date.parse(cursor.updatedAt)
+  if (!Number.isFinite(time)) return null
+  return {
+    updatedAt: new Date(Math.max(0, time - overlapMs)).toISOString(),
+    id: '',
+  }
 }
 
 /**

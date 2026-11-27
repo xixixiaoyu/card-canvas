@@ -1,5 +1,9 @@
 import Dexie, { type Table } from 'dexie'
-import type { SyncMetaRecord, SyncOutboxRecord } from '../lib/sync/types'
+import type {
+  SyncConflict,
+  SyncMetaRecord,
+  SyncOutboxRecord,
+} from '../lib/sync/types'
 import type {
   Board,
   BoardItem,
@@ -23,6 +27,7 @@ export class KnowledgeDatabase extends Dexie {
   boards!: Table<Board, string>
   syncOutbox!: Table<SyncOutboxRecord, string>
   syncMeta!: Table<SyncMetaRecord, string>
+  syncConflicts!: Table<SyncConflict, string>
   cardVersions!: Table<CardVersion, string>
   attachments!: Table<CardAttachment, string>
   boardZones!: Table<BoardZone, string>
@@ -59,6 +64,10 @@ export class KnowledgeDatabase extends Dexie {
 
     this.version(6).stores({
       boardZones: 'id, boardId, updatedAt, isDeleted',
+    })
+
+    this.version(7).stores({
+      syncConflicts: 'key, table, recordId, detectedAt',
     })
   }
 }

@@ -78,6 +78,14 @@ function queryBuilder(table: string) {
     eq: () => builder,
     or: () => builder,
     order: () => builder,
+    limit: () =>
+      Promise.resolve({
+        data:
+          remoteRows[table as keyof typeof remoteRows]?.map((row) => ({
+            ...row,
+          })) ?? [],
+        error: null,
+      }),
     range: () =>
       Promise.resolve({
         data:

@@ -8,6 +8,7 @@ import {
 } from '../lib/tab-sync'
 import { normalizeTags } from '../lib/tags'
 import { parseAtomicMarkdown, toggleTaskLine } from '../lib/atomic-markdown'
+import { parseCardHighlights } from '../lib/record-validation'
 import { isDailyTodoCard, isEmptyDailyTodoCard } from '../lib/daily-todo'
 import { SYNC_META_KEYS } from '../lib/sync/types'
 import type {
@@ -90,7 +91,11 @@ const CARD_VERSION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 const LEGACY_PLACEMENT_MIGRATION_KEY = 'legacy-unplaced-migrated'
 
 function normalizeCard(card: Card): Card {
-  return { ...card, tags: normalizeTags(card.tags ?? []) }
+  return {
+    ...card,
+    tags: normalizeTags(card.tags ?? []),
+    highlights: parseCardHighlights(card.highlights),
+  }
 }
 
 /**
@@ -336,7 +341,23 @@ export const useBoardStore = defineStore('board', () => {
     if (staleIds.length) await db.cardVersions.bulkDelete(staleIds)
   }
 
-  async function hardDeleteCardData(cardId: string) {
+  async function purgeCardData(
+    cardId: string,
+    purgedAt = Date.now(),
+  ): Promise<Card | null> {
+    const stored = await db.cards.get(cardId)
+    if (!stored?.isDeleted) return null
+    const tombstone: Card = {
+      id: stored.id,
+      title: '',
+      content: '',
+      tags: [],
+      createdAt: stored.createdAt,
+      updatedAt: purgedAt,
+      isDeleted: true,
+      purged: true,
+    }
+
     await db.transaction(
       'rw',
       db.cards,
@@ -345,7 +366,7 @@ export const useBoardStore = defineStore('board', () => {
       db.connections,
       db.cardVersions,
       async () => {
-        await db.cards.delete(cardId)
+        await db.cards.put(tombstone)
         await db.attachments.where('cardId').equals(cardId).delete()
         await db.boardItems.where('cardId').equals(cardId).delete()
         const [outgoing, incoming] = await Promise.all([
@@ -358,14 +379,15 @@ export const useBoardStore = defineStore('board', () => {
         await db.cardVersions.where('cardId').equals(cardId).delete()
       },
     )
+    return tombstone
   }
 
   async function purgeExpiredTrash() {
     const cutoff = Date.now() - CARD_VERSION_RETENTION_MS
     const expired = (await db.cards.toArray()).filter(
-      (card) => card.isDeleted && card.updatedAt < cutoff,
+      (card) => card.isDeleted && !card.purged && card.updatedAt < cutoff,
     )
-    for (const card of expired) await hardDeleteCardData(card.id)
+    for (const card of expired) await purgeCardData(card.id)
     if (expired.length) broadcastWorkspaceChange('all')
   }
 
@@ -661,9 +683,11 @@ export const useBoardStore = defineStore('board', () => {
     )
 
     replaceLocalCard(card)
-    replaceLocalItem(item)
-    selectItem(item.id)
-    markLanding(item.id)
+    if (!activeBoardId.value || boardId === activeBoardId.value) {
+      replaceLocalItem(item)
+      selectItem(item.id)
+      markLanding(item.id)
+    }
 
     try {
       await db.transaction(
@@ -682,8 +706,10 @@ export const useBoardStore = defineStore('board', () => {
       broadcastWorkspaceChange('all')
     } catch (cause) {
       removeLocalCard(card.id)
-      removeLocalItem(item.id)
-      removeSelectedItem(item.id)
+      if (!activeBoardId.value || boardId === activeBoardId.value) {
+        removeLocalItem(item.id)
+        removeSelectedItem(item.id)
+      }
 
       console.error('[card-canvas] Unable to capture and place card', cause)
       throw cause instanceof Error ? cause : new Error(String(cause))
@@ -708,8 +734,10 @@ export const useBoardStore = defineStore('board', () => {
           },
         )
         removeLocalCard(card.id)
-        removeLocalItem(item.id)
-        removeSelectedItem(item.id)
+        if (!activeBoardId.value || boardId === activeBoardId.value) {
+          removeLocalItem(item.id)
+          removeSelectedItem(item.id)
+        }
         broadcastWorkspaceChange('all')
       },
       redo: async () => {
@@ -727,7 +755,11 @@ export const useBoardStore = defineStore('board', () => {
           },
         )
         replaceLocalCard(cardSnapshot)
-        replaceLocalItem(itemSnapshot)
+        if (!activeBoardId.value || boardId === activeBoardId.value) {
+          replaceLocalItem(itemSnapshot)
+          selectItem(item.id)
+          markLanding(item.id)
+        }
         selectItem(itemSnapshot.id)
         broadcastWorkspaceChange('all')
       },
@@ -1735,7 +1767,7 @@ export const useBoardStore = defineStore('board', () => {
     boardId = activeBoardId.value,
   ): Promise<BoardItem | null> {
     const stored = await db.cards.get(cardId)
-    if (!stored?.isDeleted) return null
+    if (!stored?.isDeleted || stored.purged) return null
     const restored: Card = {
       ...plainRecord(stored),
       updatedAt: Date.now(),
@@ -1791,8 +1823,8 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   async function purgeCard(cardId: string): Promise<boolean> {
-    const card = await db.cards.get(cardId)
-    if (!card?.isDeleted) return false
+    const tombstone = await purgeCardData(cardId)
+    if (!tombstone) return false
 
     removeLocalCard(cardId)
     for (const item of items.value.filter((entry) => entry.cardId === cardId)) {
@@ -1804,8 +1836,7 @@ export const useBoardStore = defineStore('board', () => {
       removeLocalConnection(connection.id)
     }
     pruneSelectedItems()
-
-    await hardDeleteCardData(cardId)
+    clearHistory()
     broadcastWorkspaceChange('all')
     return true
   }

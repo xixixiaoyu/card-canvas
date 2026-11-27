@@ -938,8 +938,17 @@ describe('board store', () => {
 
     expect(await board.deleteCard(card.id)).toBe(true)
     expect(await board.purgeCard(card.id)).toBe(true)
-    expect(await db.cards.get(card.id)).toBeUndefined()
+    expect(await db.cards.get(card.id)).toMatchObject({
+      id: card.id,
+      title: '',
+      content: '',
+      tags: [],
+      isDeleted: true,
+      purged: true,
+    })
     expect(await db.boardItems.where('cardId').equals(card.id).count()).toBe(0)
+    expect(await board.restoreCard(card.id, 'board-main')).toBeNull()
+    expect(board.canUndo).toBe(false)
   })
 
   it('keeps recent versions and restores an earlier snapshot', async () => {

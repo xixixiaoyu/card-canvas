@@ -34,6 +34,14 @@ const testTone = ref<'idle' | 'success' | 'error'>('idle')
 let restoreFocus: HTMLElement | null = null
 
 const canTest = computed(() => Boolean(draft.apiKey.trim()) && !testing.value)
+const requestTarget = computed(() => {
+  const endpoint = normalizeAIConfig(draft).baseUrl.replace(/\/+$/, '')
+  try {
+    return new URL(endpoint, window.location.origin).toString()
+  } catch {
+    return endpoint
+  }
+})
 
 function setBackgroundInert(inert: boolean) {
   const app = document.getElementById('app')
@@ -341,6 +349,11 @@ onBeforeUnmount(() => {
                   >
                     默认端点经同源代理转发。自定义第三方兼容地址时必须包含完整的
                     Chat Completions 路径。
+                  </span>
+                  <span
+                    class="mt-1 block break-all font-mono text-[9px] leading-4 text-stone-400 dark:text-zinc-500"
+                  >
+                    API Key 只会发送到 {{ requestTarget }}
                   </span>
                 </label>
               </div>

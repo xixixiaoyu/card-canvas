@@ -163,6 +163,52 @@ describe('workspace backup', () => {
     expect(item).toMatchObject({ x: 12, y: 34, cardId: 'card-imported' })
   })
 
+  it('rejects malformed highlights and unsafe record IDs', async () => {
+    const base: any = {
+      app: 'card-canvas',
+      version: 4,
+      cards: [
+        {
+          id: 'card-invalid-highlight',
+          title: '标题',
+          content: '正文',
+          tags: [],
+          createdAt: 1,
+          updatedAt: 2,
+          highlights: [{ order: '01', label: null, text: '内容' }],
+        },
+      ],
+      boardItems: [],
+    }
+
+    await expect(importBackupText(JSON.stringify(base))).rejects.toThrow(
+      '卡片重点',
+    )
+
+    base.cards[0]!.id = 'card,invalid'
+    base.cards[0]!.highlights = []
+    await expect(importBackupText(JSON.stringify(base))).rejects.toThrow(
+      '卡片 id',
+    )
+  })
+
+  it('never revives a permanently purged card from an older backup', async () => {
+    const board = await seed()
+    const card = board.cards[0]!
+    const backup = await createBackup()
+    await board.deleteCard(card.id)
+    await board.purgeCard(card.id)
+
+    await importBackupText(JSON.stringify(backup), undefined, 'overwrite')
+
+    expect(await db.cards.get(card.id)).toMatchObject({
+      isDeleted: true,
+      purged: true,
+      title: '',
+      content: '',
+    })
+  })
+
   it('includes board zones and repairs item membership without its zone', async () => {
     const board = await seed()
     await db.boards.put({

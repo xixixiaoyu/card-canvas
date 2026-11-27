@@ -4,6 +4,7 @@ import {
   localRecordToRemote,
   parsePullCursor,
   pullCursorFilter,
+  pullCursorWithOverlap,
   remoteRecordToLocal,
   shouldAcceptRemoteRevision,
 } from '../src/lib/sync/mapping'
@@ -41,7 +42,7 @@ describe('Supabase record mapping', () => {
     })
   })
 
-  it('maps a soft-deleted local card to a remote tombstone', () => {
+  it('preserves content for a recoverable soft-deleted card', () => {
     const remote = localRecordToRemote(
       {
         table: 'cards',
@@ -49,13 +50,13 @@ describe('Supabase record mapping', () => {
         operation: 'upsert',
         updatedAt: 2000,
         payload: {
-          title: '不应上传的标题',
-          content: '不应上传的正文',
-          tags: ['敏感标签'],
+          title: '可恢复标题',
+          content: '可恢复正文',
+          tags: ['可恢复标签'],
           createdAt: 1000,
           updatedAt: 2000,
           isDeleted: true,
-          highlights: [{ order: '01', label: '隐私', text: '内容' }],
+          highlights: [{ order: '01', label: '重点', text: '内容' }],
         },
       },
       'user-a',
@@ -64,11 +65,44 @@ describe('Supabase record mapping', () => {
 
     expect(remote).toMatchObject({
       id: 'card-deleted',
+      title: '可恢复标题',
+      content: '可恢复正文',
+      tags: ['可恢复标签'],
+      highlights: [{ order: '01', label: '重点', text: '内容' }],
+      updated_at: 2000,
+      is_deleted: true,
+    })
+  })
+
+  it('clears content for a permanent card tombstone', () => {
+    const remote = localRecordToRemote(
+      {
+        table: 'cards',
+        recordId: 'card-purged',
+        operation: 'upsert',
+        updatedAt: 3000,
+        payload: {
+          title: '不应保留的标题',
+          content: '不应保留的正文',
+          tags: ['敏感'],
+          createdAt: 1000,
+          updatedAt: 3000,
+          isDeleted: true,
+          purged: true,
+          highlights: [{ order: '01', label: '隐私', text: '内容' }],
+        },
+      },
+      'user-a',
+      'client-a',
+    )
+
+    expect(remote).toMatchObject({
+      id: 'card-purged',
       title: '',
       content: '',
       tags: [],
       highlights: null,
-      updated_at: 2000,
+      purged: true,
       is_deleted: true,
     })
   })
@@ -276,5 +310,29 @@ describe('Supabase record mapping', () => {
       id: '',
     })
     expect(parsePullCursor(null)).toBeNull()
+  })
+
+  it('quotes cursor IDs containing PostgREST reserved characters', () => {
+    expect(
+      pullCursorFilter({
+        updatedAt: '2026-11-11T10:00:00.300Z',
+        id: 'card,quoted"value',
+      }),
+    ).toContain('id.gt."card,quoted\\"value"')
+  })
+
+  it('rewinds the incremental cursor for overlap reconciliation', () => {
+    expect(
+      pullCursorWithOverlap(
+        {
+          updatedAt: '2026-11-11T10:00:00.300Z',
+          id: 'card-z',
+        },
+        60_000,
+      ),
+    ).toEqual({
+      updatedAt: '2026-11-11T09:59:00.300Z',
+      id: '',
+    })
   })
 })

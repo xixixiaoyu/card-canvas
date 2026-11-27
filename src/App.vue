@@ -25,6 +25,7 @@ import CardNode from './components/canvas/CardNode.vue'
 import BoardZone from './components/canvas/BoardZone.vue'
 import EmptyBoardState from './components/canvas/EmptyBoardState.vue'
 import CloudAccount from './components/auth/CloudAccount.vue'
+import AuthModal from './components/auth/AuthModal.vue'
 import BoardSwitcher from './components/board/BoardSwitcher.vue'
 import DataMenu from './components/ui/DataMenu.vue'
 import MobileUtilityMenu from './components/ui/MobileUtilityMenu.vue'
@@ -115,6 +116,9 @@ const isBoardPickerOpen = ref(false)
 const isDeleteDialogOpen = ref(false)
 const isTrashOpen = ref(false)
 const isCardHistoryOpen = ref(false)
+const workspaceProtected = ref(false)
+const protectedAuthOpen = ref(false)
+const confirmClearProtected = ref(false)
 const radarCard = ref<Card | null>(null)
 const boardPickerCard = ref<Card | null>(null)
 const deleteDialogCard = ref<Card | null>(null)
@@ -254,11 +258,50 @@ watch(
 
 watch(
   () => auth.user?.id,
-  (userId) => {
-    if (userId) void sync.start(userId)
-    else sync.stop()
+  async (userId) => {
+    if (booting) return
+    if (userId) {
+      workspaceProtected.value = false
+      protectedAuthOpen.value = false
+      confirmClearProtected.value = false
+      if (!board.isHydrated) await initializeBoard()
+      await sync.start(userId)
+      return
+    }
+
+    sync.stop()
+    await sync.probeOwner()
+    workspaceProtected.value = Boolean(sync.ownerId)
+    if (workspaceProtected.value) {
+      isCaptureOpen.value = false
+      isSpotlightOpen.value = false
+      isActionTrayOpen.value = false
+      isConnectionRadarOpen.value = false
+      isTrashOpen.value = false
+      isBoardPickerOpen.value = false
+      isDeleteDialogOpen.value = false
+      isCardHistoryOpen.value = false
+    }
   },
 )
+
+async function forgetProtectedWorkspace() {
+  if (!confirmClearProtected.value) {
+    confirmClearProtected.value = true
+    return
+  }
+  await sync.clearLocalWorkspace()
+  sync.stop()
+  workspaceProtected.value = false
+  confirmClearProtected.value = false
+  protectedAuthOpen.value = false
+  board.clearHistory()
+  await initializeBoard()
+  toast.push('本机云端副本已清除，可重新登录恢复。', {
+    tone: 'info',
+    timeout: 4200,
+  })
+}
 
 function handleStageReady(boardId: string) {
   if (boardId !== workspace.activeBoardId) return
@@ -696,7 +739,12 @@ function hasBlockingOverlay() {
 }
 
 function canHandleCanvasPaste(event: ClipboardEvent) {
-  if (event.defaultPrevented || sync.phase === 'locked' || !board.isHydrated) {
+  if (
+    workspaceProtected.value ||
+    event.defaultPrevented ||
+    sync.phase === 'locked' ||
+    !board.isHydrated
+  ) {
     return false
   }
   if (hasBlockingOverlay()) return false
@@ -794,11 +842,23 @@ async function capturePastedClipboard(rawText: string, imageFiles: File[]) {
     return
   }
 
+  const targetBoardId = workspace.activeBoardId
+  const targetBoardName = workspace.activeBoardName
+  const textDraft = buildPastedCardDraft(rawText)
+  const targetPlacement = buildCanvasPlacement(
+    estimatePastedCardHeight(textDraft?.content ?? '', []),
+  )
   const { attachments: pastedAttachments, firstError } =
     await preparePastedImages(imageFiles)
-  const textDraft = buildPastedCardDraft(rawText)
   if (!textDraft && !pastedAttachments.length) {
     toast.push(firstError ?? '这次没有可粘贴的文字或图片。', {
+      tone: 'error',
+      timeout: 5000,
+    })
+    return
+  }
+  if (!workspace.boards.some((entry) => entry.id === targetBoardId)) {
+    toast.push('粘贴期间目标白板已被删除，内容未保存。', {
       tone: 'error',
       timeout: 5000,
     })
@@ -820,18 +880,25 @@ async function capturePastedClipboard(rawText: string, imageFiles: File[]) {
   try {
     const result = await board.captureAndPlace(
       draft,
-      workspace.activeBoardId,
-      buildCanvasPlacement(
-        estimatePastedCardHeight(content, pastedAttachments),
-      ),
+      targetBoardId,
+      targetPlacement,
       pastedAttachments,
     )
     attachments.rememberForCard(result.card.id, result.attachments)
-    toast.push(textDraft ? '已粘贴为卡片。' : '图片已粘贴为卡片。', {
-      tone: 'success',
-      timeout: 5000,
-      action: { label: '撤销', run: () => board.undo() },
-    })
+    const destination =
+      workspace.activeBoardId === targetBoardId
+        ? ''
+        : `，并保存到「${targetBoardName}」`
+    toast.push(
+      textDraft
+        ? `已粘贴为卡片${destination}。`
+        : `图片已粘贴为卡片${destination}。`,
+      {
+        tone: 'success',
+        timeout: 5000,
+        action: { label: '撤销', run: () => board.undo() },
+      },
+    )
   } catch (cause) {
     console.error('[card-canvas] Unable to paste into a card', cause)
     toast.push('粘贴为卡片失败，内容未改动。', { tone: 'error' })
@@ -1059,7 +1126,9 @@ function isEditableTarget(target: EventTarget | null) {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.isComposing) return
+  if (workspaceProtected.value || event.defaultPrevented || event.isComposing) {
+    return
+  }
   if (sync.phase === 'locked') return
   if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
 
@@ -1136,8 +1205,15 @@ function handleGlobalKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   void (async () => {
-    await initializeBoard()
     await auth.initialize()
+    await sync.probeOwner()
+    if (!auth.user && sync.ownerId) {
+      workspaceProtected.value = true
+      booting = false
+      return
+    }
+    await initializeBoard()
+    if (auth.user) await sync.start(auth.user.id)
   })()
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('paste', handleCanvasPaste)
@@ -1182,7 +1258,7 @@ onBeforeUnmount(() => {
 
 <template>
   <CanvasStage
-    v-if="board.isHydrated"
+    v-if="board.isHydrated && !workspaceProtected"
     :key="workspace.activeBoardId"
     :inert="sync.phase === 'locked'"
     ref="stageRef"
@@ -1260,7 +1336,7 @@ onBeforeUnmount(() => {
             <p
               class="brand-subtitle mt-1 font-mono text-[9px] uppercase tracking-[0.2em] text-stone-500 dark:text-zinc-500"
             >
-              v1.19.0 · Local-first
+              v1.20.0 · Local-first
             </p>
           </div>
 
@@ -1475,7 +1551,7 @@ onBeforeUnmount(() => {
           </span>
           <span>Local-first · {{ databaseLabel }}</span>
           <span class="text-stone-300 dark:text-zinc-700">·</span>
-          <span>v1.19.0</span>
+          <span>v1.20.0</span>
         </div>
 
         <div class="hidden items-center gap-3 xl:flex">
@@ -1525,17 +1601,31 @@ onBeforeUnmount(() => {
       <p
         class="mt-5 font-mono text-[9px] uppercase tracking-[0.22em] text-stone-500 dark:text-zinc-500"
       >
-        {{ board.status === 'error' ? 'Local board offline' : 'Opening board' }}
+        {{
+          workspaceProtected
+            ? 'Protected workspace'
+            : board.status === 'error'
+              ? 'Local board offline'
+              : 'Opening board'
+        }}
       </p>
       <p class="mt-2 font-serif text-xl text-stone-800 dark:text-zinc-200">
         {{
-          board.status === 'error'
-            ? '本地白板暂时无法打开'
-            : '正在准备卡片与空间'
+          workspaceProtected
+            ? '登录后继续访问本机云端副本'
+            : board.status === 'error'
+              ? '本地白板暂时无法打开'
+              : '正在准备卡片与空间'
         }}
       </p>
       <p
-        v-if="board.status === 'error'"
+        v-if="workspaceProtected"
+        class="mt-3 max-w-sm text-[12px] leading-6 text-stone-500 dark:text-zinc-500"
+      >
+        本机保存了受账号保护的工作区。重新登录原账号后才能读取、编辑、导出或同步这些内容。
+      </p>
+      <p
+        v-else-if="board.status === 'error'"
         class="mt-3 max-w-xs break-words font-mono text-[10px] leading-5 text-stone-500 dark:text-zinc-500"
       >
         {{ board.error }}
@@ -1545,7 +1635,23 @@ onBeforeUnmount(() => {
       </p>
 
       <button
-        v-if="board.status === 'error'"
+        v-if="workspaceProtected"
+        type="button"
+        class="mt-6 rounded-full bg-stone-900 px-5 py-2 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-stone-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/50 dark:bg-zinc-100 dark:text-zinc-900"
+        @click="protectedAuthOpen = true"
+      >
+        重新登录
+      </button>
+      <button
+        v-if="workspaceProtected"
+        type="button"
+        class="mt-2 rounded-full px-4 py-1.5 text-[10px] text-rose-600 hover:bg-rose-500/[0.06] dark:text-rose-300"
+        @click="forgetProtectedWorkspace"
+      >
+        {{ confirmClearProtected ? '再次点击确认清除' : '清除本机副本' }}
+      </button>
+      <button
+        v-else-if="board.status === 'error'"
         type="button"
         class="mt-6 rounded-full border border-stone-300/80 bg-white/70 px-5 py-2 text-[11px] font-medium text-stone-700 shadow-sm backdrop-blur-md transition-colors hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/[0.08] dark:focus-visible:ring-white/25"
         @click="initializeBoard"
@@ -1573,6 +1679,7 @@ onBeforeUnmount(() => {
   <ShortcutModal v-model:open="isShortcutOpen" />
 
   <AISettingsModal v-model:open="isAISettingsOpen" />
+  <AuthModal v-model:open="protectedAuthOpen" />
   <ConnectionRadar
     v-model:open="isConnectionRadarOpen"
     :card="radarCard"
