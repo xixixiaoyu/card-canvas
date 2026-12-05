@@ -1,5 +1,5 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../src/db'
 import { SYNC_META_KEYS } from '../src/lib/sync/types'
 import { useBoardStore } from '../src/stores/board'
@@ -28,6 +28,7 @@ describe('board and card isolation', () => {
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
     await db.delete()
   })
 
@@ -98,6 +99,89 @@ describe('board and card isolation', () => {
     expect(
       await db.boardItems.where('boardId').equals('board-isolation-c').count(),
     ).toBe(1)
+  })
+
+  it('never applies a delayed refresh from the previously active board', async () => {
+    const board = useBoardStore()
+    await board.initialize('board-main')
+    await db.boards.bulkPut(boards)
+
+    const a1 = await board.captureAndPlace(
+      { title: 'A1', content: '', tags: [] },
+      'board-main',
+      { x: 0, y: 0 },
+    )
+    const a2 = await board.captureAndPlace(
+      { title: 'A2', content: '', tags: [] },
+      'board-main',
+      { x: 500, y: 0 },
+    )
+    await board.createConnection(a1.card.id, a2.card.id)
+    await board.createZone({
+      title: 'A 区域',
+      color: 'amber',
+      itemIds: [a1.item.id, a2.item.id],
+    })
+
+    await board.loadBoard('board-isolation-b')
+    const b1 = await board.captureAndPlace(
+      { title: 'B1', content: '', tags: [] },
+      'board-isolation-b',
+      { x: 0, y: 0 },
+    )
+    const b2 = await board.captureAndPlace(
+      { title: 'B2', content: '', tags: [] },
+      'board-isolation-b',
+      { x: 500, y: 0 },
+    )
+    const bConnection = await board.createConnection(b1.card.id, b2.card.id)
+    const bZone = await board.createZone({
+      title: 'B 区域',
+      color: 'sky',
+      itemIds: [b1.item.id, b2.item.id],
+    })
+
+    await board.loadBoard('board-main')
+    const connectionGate: { release: (() => void) | null } = { release: null }
+    const connectionRead = new Promise<void>((resolve) => {
+      connectionGate.release = resolve
+    })
+    let whereReadStarted: (() => void) | null = null
+    const whereStarted = new Promise<void>((resolve) => {
+      whereReadStarted = resolve
+    })
+    const originalWhere = db.connections.where.bind(db.connections)
+    let delayed = false
+    vi.spyOn(db.connections, 'where').mockImplementation(((field: string) => {
+      if (field === 'boardId' && !delayed) {
+        delayed = true
+        whereReadStarted?.()
+        return {
+          equals: () => ({
+            toArray: async () => {
+              await connectionRead
+              return originalWhere(field as never)
+                .equals('board-main')
+                .toArray()
+            },
+          }),
+        }
+      }
+      return originalWhere(field as never)
+    }) as typeof db.connections.where)
+
+    const refreshing = board.refresh()
+    await whereStarted
+    await board.loadBoard('board-isolation-b')
+    connectionGate.release?.()
+    await refreshing
+
+    expect(board.activeBoardId).toBe('board-isolation-b')
+    expect(board.connections.map((entry) => entry.id)).toEqual([
+      bConnection?.id,
+    ])
+    expect(board.zones.map((entry) => entry.id)).toEqual([bZone?.id])
+    expect(board.entries.every((entry) => entry.card.content === '')).toBe(true)
   })
 
   it('reloads a board without claiming cards from another board', async () => {

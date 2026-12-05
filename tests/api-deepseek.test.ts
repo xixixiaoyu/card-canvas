@@ -107,4 +107,59 @@ describe('production DeepSeek proxy', () => {
 
     expect(response.status).toBe(504)
   })
+
+  it('keeps the timeout active until a streaming response finishes', async () => {
+    vi.useFakeTimers()
+    let upstreamSignal: AbortSignal | undefined
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null =
+      null
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init: RequestInit) => {
+        upstreamSignal = init.signal ?? undefined
+        upstreamSignal?.addEventListener(
+          'abort',
+          () =>
+            streamController?.error(new DOMException('Aborted', 'AbortError')),
+          { once: true },
+        )
+        return Promise.resolve(
+          new Response(stream, {
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+        )
+      }),
+    )
+
+    const response = await handler(
+      new Request('https://card-canvas.test/api/deepseek', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer streaming-timeout-key',
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: '{}',
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(response.body).not.toBeNull()
+
+    const read = response
+      .body!.getReader()
+      .read()
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+    await vi.advanceTimersByTimeAsync(30_001)
+
+    expect(upstreamSignal?.aborted).toBe(true)
+    await expect(read).resolves.toMatchObject({ ok: false })
+  })
 })

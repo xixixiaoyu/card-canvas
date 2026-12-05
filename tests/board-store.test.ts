@@ -936,6 +936,11 @@ describe('board store', () => {
     expect(restoredItem?.boardId).toBe('board-main')
     expect((await db.cards.get(card.id))?.isDeleted).toBeUndefined()
 
+    const serverUpdatedAt = '2026-11-30T08:00:00.000Z'
+    await db.cards.put({
+      ...(await db.cards.get(card.id))!,
+      serverUpdatedAt,
+    })
     expect(await board.deleteCard(card.id)).toBe(true)
     expect(await board.purgeCard(card.id)).toBe(true)
     expect(await db.cards.get(card.id)).toMatchObject({
@@ -945,6 +950,7 @@ describe('board store', () => {
       tags: [],
       isDeleted: true,
       purged: true,
+      serverUpdatedAt,
     })
     expect(await db.boardItems.where('cardId').equals(card.id).count()).toBe(0)
     expect(await board.restoreCard(card.id, 'board-main')).toBeNull()

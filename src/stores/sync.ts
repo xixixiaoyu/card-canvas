@@ -320,8 +320,18 @@ export const useSyncStore = defineStore('sync', () => {
     }
   }
 
+  function hasActiveOwnership() {
+    if (!activeUserId) return false
+    if (!ownerId.value || ownerId.value !== activeUserId) {
+      phase.value = 'locked'
+      error.value = '本机数据已绑定另一个云端账号，为避免数据混用已暂停同步。'
+      return false
+    }
+    return phase.value !== 'locked'
+  }
+
   function scheduleSync(delay = PUSH_DEBOUNCE_MS) {
-    if (!activeUserId || !isSupabaseConfigured) return
+    if (!activeUserId || !isSupabaseConfigured || !hasActiveOwnership()) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       phase.value = 'offline'
       return
@@ -625,9 +635,23 @@ export const useSyncStore = defineStore('sync', () => {
     key: string,
     strategy: 'local' | 'remote',
   ): Promise<boolean> {
-    if (!activeUserId) return false
+    if (!hasActiveOwnership()) return false
     const conflict = await db.syncConflicts.get(key)
     if (!conflict) return false
+
+    const latestLocal = (await db.syncOutbox.get(key)) ?? conflict.local
+    const localPermanentlyDeletes =
+      latestLocal.operation === 'delete' || latestLocal.payload.purged === true
+    if (
+      strategy === 'local' &&
+      conflict.table === 'cards' &&
+      conflict.remote?.purged === true &&
+      !localPermanentlyDeletes
+    ) {
+      error.value =
+        '云端已永久删除这张卡片，不能用旧设备上的正文恢复。请采用云端结果，或将正文另存为新卡片。'
+      return false
+    }
 
     if (strategy === 'remote') {
       await db.syncOutbox.delete(conflict.key)
@@ -645,13 +669,13 @@ export const useSyncStore = defineStore('sync', () => {
           ? conflict.remote.server_updated_at
           : undefined
       await db.syncOutbox.put({
-        ...conflict.local,
+        ...latestLocal,
         payload:
           conflict.table === 'cards' &&
-          conflict.local.operation !== 'delete' &&
-          conflict.local.payload.purged !== true
-            ? { ...conflict.local.payload, purged: false }
-            : conflict.local.payload,
+          latestLocal.operation !== 'delete' &&
+          latestLocal.payload.purged !== true
+            ? { ...latestLocal.payload, purged: false }
+            : latestLocal.payload,
         baseServerUpdatedAt: remoteTime,
         changeId: `change-${crypto.randomUUID()}`,
         updatedAt: Date.now(),
@@ -854,6 +878,7 @@ export const useSyncStore = defineStore('sync', () => {
         let pageCursor = fullPullDue
           ? null
           : pullCursorWithOverlap(cursor, PULL_OVERLAP_MS)
+        const fullScan = pageCursor === null
 
         while (true) {
           let query = supabase
@@ -894,10 +919,10 @@ export const useSyncStore = defineStore('sync', () => {
           changed =
             (await applyRemoteRows(table, rows, {
               cursor: rowsCursor,
-              fullPullAt: finished ? Date.now() : undefined,
+              fullPullAt: finished && fullScan ? Date.now() : undefined,
             })) || changed
           if (finished) {
-            if (!rows.length) {
+            if (!rows.length && fullScan) {
               await writeMeta(tableFullPullKey(table), Date.now())
             }
             break
@@ -938,6 +963,7 @@ export const useSyncStore = defineStore('sync', () => {
 
   async function synchronize() {
     if (!activeUserId || !isSupabaseConfigured) return
+    if (!hasActiveOwnership()) return
     if (running) {
       rerunRequested = true
       return running
@@ -1095,10 +1121,10 @@ export const useSyncStore = defineStore('sync', () => {
     }
 
     stop()
-    activeUserId = userId
     const startGeneration = generation
     const isCurrentStart = () =>
-      generation === startGeneration && activeUserId === userId
+      generation === startGeneration &&
+      (activeUserId === null || activeUserId === userId)
 
     if (!isSupabaseConfigured) {
       phase.value = 'disabled'
@@ -1115,6 +1141,7 @@ export const useSyncStore = defineStore('sync', () => {
         if (!isCurrentStart()) return
         let pristineClaim = false
         if (!storedOwnerId) {
+          activeUserId = userId
           pristineClaim = await hasPristineLocalWorkspace()
           if (!isCurrentStart()) return
           if (pristineClaim) await clearPristineLocalWorkspace()
@@ -1122,11 +1149,15 @@ export const useSyncStore = defineStore('sync', () => {
           await clearPullCursors()
           if (!isCurrentStart()) return
           await writeMeta(SYNC_META_KEYS.ownerId, userId)
+          ownerId.value = userId
         } else if (storedOwnerId !== userId) {
+          activeUserId = null
           phase.value = 'locked'
           error.value =
             '本机数据已绑定另一个云端账号，为避免数据混用已暂停同步。'
           return
+        } else {
+          activeUserId = userId
         }
 
         const removedLocalDemo = await removeLegacyDemoData()
@@ -1175,7 +1206,7 @@ export const useSyncStore = defineStore('sync', () => {
         clearRetryTimer()
         retryTimer = setTimeout(() => {
           retryTimer = null
-          if (activeUserId !== userId) return
+          if (activeUserId && activeUserId !== userId) return
           stop()
           void Promise.resolve(start(userId)).catch((retryCause: unknown) => {
             console.error(

@@ -354,6 +354,7 @@ export const useBoardStore = defineStore('board', () => {
       tags: [],
       createdAt: stored.createdAt,
       updatedAt: purgedAt,
+      serverUpdatedAt: stored.serverUpdatedAt,
       isDeleted: true,
       purged: true,
     }
@@ -1461,9 +1462,9 @@ export const useBoardStore = defineStore('board', () => {
 
   async function deleteCards(cardIds: string[]): Promise<boolean> {
     const requestedIds = new Set(cardIds)
-    const cardSnapshots = cards.value
-      .filter((card) => requestedIds.has(card.id))
-      .map((card) => plainRecord(card))
+    const cardSnapshots = (await db.cards.bulkGet([...requestedIds]))
+      .filter((card): card is Card => Boolean(card))
+      .map(plainRecord)
     if (!cardSnapshots.length) return false
 
     const ids = new Set(cardSnapshots.map((card) => card.id))
@@ -1611,9 +1612,9 @@ export const useBoardStore = defineStore('board', () => {
     if (!items.length) return false
 
     const affectedIds = new Set(items.map((item) => item.cardId))
-    const cardSnapshots = cards.value
-      .filter((card) => affectedIds.has(card.id))
-      .map((card) => plainRecord(card))
+    const cardSnapshots = (await db.cards.bulkGet([...affectedIds]))
+      .filter((card): card is Card => Boolean(card))
+      .map(plainRecord)
     if (!cardSnapshots.length) return false
 
     const allConnections = boardConnections.filter(
@@ -2415,32 +2416,22 @@ export const useBoardStore = defineStore('board', () => {
   async function refreshFromDb() {
     const boardId = activeBoardId.value
     if (!boardId || status.value !== 'ready') return
+    const token = loadToken
 
     try {
-      const [storedCards, storedItems, storedZones] = await Promise.all([
-        db.cards.toArray(),
-        db.boardItems.where('boardId').equals(boardId).toArray(),
-        db.boardZones.where('boardId').equals(boardId).toArray(),
-      ])
+      const snapshot = await readBoard(boardId)
+      if (
+        token !== loadToken ||
+        activeBoardId.value !== boardId ||
+        status.value !== 'ready'
+      ) {
+        return
+      }
 
-      if (activeBoardId.value !== boardId || status.value !== 'ready') return
-
-      const liveCards = storedCards
-        .filter((card) => !card.isDeleted)
-        .map(normalizeCard)
-      const liveCardIds = new Set(liveCards.map((card) => card.id))
-
-      cards.value = liveCards
-      items.value = storedItems
-        .filter((item) => liveCardIds.has(item.cardId))
-        .sort((a, b) => a.id.localeCompare(b.id))
-      connections.value = await db.connections
-        .where('boardId')
-        .equals(boardId)
-        .toArray()
-      zones.value = storedZones
-        .filter((zone) => !zone.isDeleted)
-        .sort((a, b) => a.id.localeCompare(b.id))
+      cards.value = snapshot.cards
+      items.value = snapshot.items.sort((a, b) => a.id.localeCompare(b.id))
+      connections.value = snapshot.connections
+      zones.value = snapshot.zones
 
       pruneSelectedItems()
 

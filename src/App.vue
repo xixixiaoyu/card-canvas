@@ -119,6 +119,12 @@ const isCardHistoryOpen = ref(false)
 const workspaceProtected = ref(false)
 const protectedAuthOpen = ref(false)
 const confirmClearProtected = ref(false)
+const accountMismatch = computed(
+  () =>
+    Boolean(auth.user?.id) &&
+    Boolean(sync.ownerId) &&
+    auth.user?.id !== sync.ownerId,
+)
 const radarCard = ref<Card | null>(null)
 const boardPickerCard = ref<Card | null>(null)
 const deleteDialogCard = ref<Card | null>(null)
@@ -261,6 +267,13 @@ watch(
   async (userId) => {
     if (booting) return
     if (userId) {
+      const localOwner = await sync.probeOwner()
+      if (localOwner && localOwner !== userId) {
+        await sync.start(userId)
+        workspaceProtected.value = true
+        protectedAuthOpen.value = false
+        return
+      }
       workspaceProtected.value = false
       protectedAuthOpen.value = false
       confirmClearProtected.value = false
@@ -1206,8 +1219,14 @@ function handleGlobalKeydown(event: KeyboardEvent) {
 onMounted(() => {
   void (async () => {
     await auth.initialize()
-    await sync.probeOwner()
-    if (!auth.user && sync.ownerId) {
+    const localOwner = await sync.probeOwner()
+    if (auth.user && localOwner && localOwner !== auth.user.id) {
+      await sync.start(auth.user.id)
+      workspaceProtected.value = true
+      booting = false
+      return
+    }
+    if (!auth.user && localOwner) {
       workspaceProtected.value = true
       booting = false
       return
@@ -1336,7 +1355,7 @@ onBeforeUnmount(() => {
             <p
               class="brand-subtitle mt-1 font-mono text-[9px] uppercase tracking-[0.2em] text-stone-500 dark:text-zinc-500"
             >
-              v1.20.0 · Local-first
+              v1.20.1 · Local-first
             </p>
           </div>
 
@@ -1551,7 +1570,7 @@ onBeforeUnmount(() => {
           </span>
           <span>Local-first · {{ databaseLabel }}</span>
           <span class="text-stone-300 dark:text-zinc-700">·</span>
-          <span>v1.20.0</span>
+          <span>v1.20.1</span>
         </div>
 
         <div class="hidden items-center gap-3 xl:flex">
@@ -1622,7 +1641,11 @@ onBeforeUnmount(() => {
         v-if="workspaceProtected"
         class="mt-3 max-w-sm text-[12px] leading-6 text-stone-500 dark:text-zinc-500"
       >
-        本机保存了受账号保护的工作区。重新登录原账号后才能读取、编辑、导出或同步这些内容。
+        {{
+          accountMismatch
+            ? '当前登录账号与本机工作区不一致。退出当前账号并登录原账号后，才能读取、编辑、导出或同步这些内容。'
+            : '本机保存了受账号保护的工作区。重新登录原账号后才能读取、编辑、导出或同步这些内容。'
+        }}
       </p>
       <p
         v-else-if="board.status === 'error'"
@@ -1638,9 +1661,9 @@ onBeforeUnmount(() => {
         v-if="workspaceProtected"
         type="button"
         class="mt-6 rounded-full bg-stone-900 px-5 py-2 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-stone-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/50 dark:bg-zinc-100 dark:text-zinc-900"
-        @click="protectedAuthOpen = true"
+        @click="accountMismatch ? auth.signOut() : (protectedAuthOpen = true)"
       >
-        重新登录
+        {{ accountMismatch ? '退出当前账号' : '重新登录' }}
       </button>
       <button
         v-if="workspaceProtected"

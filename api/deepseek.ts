@@ -78,6 +78,40 @@ async function readLimitedBody(request: Request) {
   return new TextDecoder().decode(body)
 }
 
+function superviseResponseBody(
+  body: ReadableStream<Uint8Array>,
+  release: () => void,
+) {
+  const reader = body.getReader()
+  let released = false
+  const finish = () => {
+    if (released) return
+    released = true
+    release()
+  }
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          finish()
+          controller.close()
+          return
+        }
+        if (value) controller.enqueue(value)
+      } catch (cause) {
+        finish()
+        controller.error(cause)
+      }
+    },
+    async cancel(reason) {
+      finish()
+      await reader.cancel(reason)
+    },
+  })
+}
+
 export const config = { runtime: 'edge' }
 
 export default async function handler(request: Request) {
@@ -121,6 +155,7 @@ export default async function handler(request: Request) {
     timedOut = true
     timeoutController.abort()
   }, UPSTREAM_TIMEOUT_MS)
+  let bodyTransferred = false
 
   try {
     const signal = AbortSignal.any([request.signal, timeoutController.signal])
@@ -147,7 +182,18 @@ export default async function handler(request: Request) {
     const requestId = upstream.headers.get('x-request-id')
     if (requestId) headers.set('X-Request-Id', requestId)
 
-    return new Response(upstream.body, {
+    const responseBody = upstream.body
+      ? superviseResponseBody(upstream.body, () => {
+          clearTimeout(timeout)
+          timeoutController.abort()
+        })
+      : null
+    if (!responseBody) {
+      clearTimeout(timeout)
+      timeoutController.abort()
+    }
+    bodyTransferred = true
+    return new Response(responseBody, {
       status: upstream.status,
       headers,
     })
@@ -156,6 +202,6 @@ export default async function handler(request: Request) {
       ? json(504, 'upstream_timeout', 'DeepSeek request timed out.')
       : json(502, 'upstream_unavailable', 'DeepSeek is unreachable.')
   } finally {
-    clearTimeout(timeout)
+    if (!bodyTransferred) clearTimeout(timeout)
   }
 }

@@ -1,7 +1,11 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../src/db'
-import { SYNC_META_KEYS } from '../src/lib/sync/types'
+import {
+  SYNC_META_KEYS,
+  tableFullPullKey,
+  tablePullCursorKey,
+} from '../src/lib/sync/types'
 
 const supabaseApi = vi.hoisted(() => ({
   getSupabaseClient: vi.fn(),
@@ -238,6 +242,29 @@ describe('sync reliability', () => {
     )
   })
 
+  it('does not refresh the full-reconciliation time on an incremental pull', async () => {
+    const fullPullAt = Date.now() - 60 * 60_000
+    await db.syncMeta.bulkPut([
+      { key: tableFullPullKey('cards'), value: fullPullAt },
+      {
+        key: tablePullCursorKey('cards'),
+        value: JSON.stringify({
+          updatedAt: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+          id: '',
+        }),
+      },
+    ])
+    const { client } = createSupabaseMock()
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+
+    expect(await db.syncMeta.get(tableFullPullKey('cards'))).toMatchObject({
+      value: fullPullAt,
+    })
+  })
+
   it('keeps local work and exposes a conflict instead of overwriting a newer remote revision', async () => {
     const base = '2026-11-13T08:00:00.000Z'
     const remoteTime = '2026-11-14T10:00:00.000Z'
@@ -290,6 +317,147 @@ describe('sync reliability', () => {
     expect(await db.syncOutbox.get('cards:card-conflict')).toBeUndefined()
     expect(await db.syncConflicts.get('cards:card-conflict')).toBeUndefined()
     expect((await db.cards.get(card.id))?.content).toBe('云端正文')
+  })
+
+  it('uses the latest local outbox when resolving a conflict in favor of local', async () => {
+    const base = '2026-11-13T08:00:00.000Z'
+    const remoteTime = '2026-11-14T10:00:00.000Z'
+    const card = {
+      id: 'card-conflict-latest',
+      title: '本机第一版',
+      content: '第一版正文',
+      tags: [],
+      createdAt: 1000,
+      updatedAt: Date.parse('2026-11-13T09:00:00.000Z'),
+      serverUpdatedAt: base,
+    }
+    await db.cards.put(card)
+    await db.syncOutbox.put({
+      key: 'cards:card-conflict-latest',
+      table: 'cards',
+      recordId: card.id,
+      operation: 'upsert',
+      payload: card,
+      updatedAt: card.updatedAt,
+      baseServerUpdatedAt: base,
+      changeId: 'change-first',
+    })
+    const options: MockOptions = {
+      updateMisses: [card.id],
+      remoteRows: {
+        cards: [
+          {
+            id: card.id,
+            title: '云端版本',
+            content: '云端正文',
+            tags: [],
+            highlights: null,
+            created_at: 1000,
+            updated_at: Date.parse(remoteTime),
+            is_deleted: false,
+            server_updated_at: remoteTime,
+          },
+        ],
+      },
+    }
+    const { client, write } = createSupabaseMock(options)
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+    const sync = useSyncStore()
+    await sync.start('user-a')
+    expect(sync.conflicts).toHaveLength(1)
+
+    const latest = {
+      ...card,
+      title: '本机第二版',
+      content: '第二版最新正文',
+      updatedAt: Date.now() + 1000,
+    }
+    await db.cards.put(latest)
+    await db.syncOutbox.put({
+      key: 'cards:card-conflict-latest',
+      table: 'cards',
+      recordId: card.id,
+      operation: 'upsert',
+      payload: latest,
+      updatedAt: latest.updatedAt,
+      baseServerUpdatedAt: base,
+      changeId: 'change-second',
+    })
+    options.updateMisses = []
+
+    await expect(
+      sync.resolveConflict('cards:card-conflict-latest', 'local'),
+    ).resolves.toBe(true)
+
+    const pushed = write.mock.calls
+      .filter((call) => call[0] === 'update')
+      .at(-1)?.[2] as Array<Record<string, unknown>> | undefined
+    expect(pushed).toEqual([
+      expect.objectContaining({
+        id: card.id,
+        title: '本机第二版',
+        content: '第二版最新正文',
+      }),
+    ])
+    expect(
+      await db.syncOutbox.get('cards:card-conflict-latest'),
+    ).toBeUndefined()
+  })
+
+  it('refuses to resurrect a card permanently deleted on another device', async () => {
+    const base = '2026-11-13T08:00:00.000Z'
+    const card = {
+      id: 'card-conflict-purged',
+      title: '旧设备正文',
+      content: '不应恢复',
+      tags: [],
+      createdAt: 1000,
+      updatedAt: Date.parse('2026-11-13T09:00:00.000Z'),
+      serverUpdatedAt: base,
+    }
+    await db.cards.put(card)
+    await db.syncOutbox.put({
+      key: 'cards:card-conflict-purged',
+      table: 'cards',
+      recordId: card.id,
+      operation: 'upsert',
+      payload: card,
+      updatedAt: card.updatedAt,
+      baseServerUpdatedAt: base,
+      changeId: 'change-old-device',
+    })
+    const remoteTime = '2026-11-14T10:00:00.000Z'
+    const { client } = createSupabaseMock({
+      updateMisses: [card.id],
+      remoteRows: {
+        cards: [
+          {
+            id: card.id,
+            title: '',
+            content: '',
+            tags: [],
+            highlights: null,
+            created_at: 1000,
+            updated_at: Date.parse(remoteTime),
+            is_deleted: true,
+            purged: true,
+            server_updated_at: remoteTime,
+          },
+        ],
+      },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+    expect(sync.conflicts).toHaveLength(1)
+
+    await expect(
+      sync.resolveConflict('cards:card-conflict-purged', 'local'),
+    ).resolves.toBe(false)
+    expect(sync.error).toContain('云端已永久删除')
+    expect(await db.syncOutbox.get('cards:card-conflict-purged')).toBeDefined()
+    expect((await db.cards.get(card.id))?.content).toBe('不应恢复')
   })
 
   it('applies a permanent remote tombstone by clearing every reachable local copy', async () => {

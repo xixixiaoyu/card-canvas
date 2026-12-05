@@ -5,6 +5,7 @@ import {
   DEFAULT_AI_CONFIG,
   loadAIConfig,
   normalizeAIConfig,
+  prepareAIConfigForEndpoint,
   saveAIConfig,
 } from '../src/lib/ai/config'
 
@@ -101,6 +102,55 @@ describe('AI configuration', () => {
     const loaded = loadAIConfig()
     expect(loaded.apiKey).toBe('')
     expect(loaded.baseUrl).toBe('https://custom.example/v1/chat/completions')
+  })
+
+  it('rebinds a changed key when endpoint and key change together', () => {
+    const original = saveAIConfig({
+      ...DEFAULT_AI_CONFIG,
+      apiKey: 'old-key',
+      baseUrl: 'https://first.example/v1/chat/completions',
+    })
+    const changed = saveAIConfig(
+      {
+        ...original,
+        apiKey: 'new-key',
+        baseUrl: 'https://second.example/v1/chat/completions',
+      },
+      undefined,
+      original,
+    )
+
+    expect(changed.apiKey).toBe('new-key')
+    expect(changed.apiKeyEndpoint).toBe(
+      'https://second.example/v1/chat/completions',
+    )
+    expect(loadAIConfig().apiKey).toBe('new-key')
+    expect(
+      prepareAIConfigForEndpoint(
+        {
+          ...original,
+          apiKey: 'new-key',
+          baseUrl: 'https://second.example/v1/chat/completions',
+        },
+        original,
+      ),
+    ).toMatchObject({
+      apiKey: 'new-key',
+      apiKeyEndpoint: 'https://second.example/v1/chat/completions',
+    })
+    expect(
+      prepareAIConfigForEndpoint(
+        {
+          ...original,
+          baseUrl: 'https://second.example/v1/chat/completions',
+        },
+        original,
+        true,
+      ),
+    ).toMatchObject({
+      apiKey: 'old-key',
+      apiKeyEndpoint: 'https://second.example/v1/chat/completions',
+    })
   })
 
   it('only permits HTTPS or local HTTP development endpoints', () => {

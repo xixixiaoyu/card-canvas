@@ -10,7 +10,11 @@ import {
   Sparkles,
   X,
 } from '@lucide/vue'
-import { DEEPSEEK_API_KEYS_URL, normalizeAIConfig } from '../../lib/ai/config'
+import {
+  DEEPSEEK_API_KEYS_URL,
+  normalizeAIConfig,
+  prepareAIConfigForEndpoint,
+} from '../../lib/ai/config'
 import { AIClientError, testAIConnection } from '../../lib/ai/deepseek'
 import { useAIStore } from '../../stores/ai'
 import type { AIConfig } from '../../types/ai'
@@ -28,6 +32,7 @@ const draft = reactive<AIConfig>({ ...ai.config })
 const panelEl = ref<HTMLElement | null>(null)
 const keyEl = ref<HTMLInputElement | null>(null)
 const showKey = ref(false)
+const keyEdited = ref(false)
 const testing = ref(false)
 const testMessage = ref('')
 const testTone = ref<'idle' | 'success' | 'error'>('idle')
@@ -56,13 +61,14 @@ function close() {
 }
 
 function save() {
-  ai.save(normalizeAIConfig(draft))
+  ai.save(prepareAIConfigForEndpoint(draft, ai.config, keyEdited.value))
   close()
 }
 
 function clearKey() {
   ai.clearKey()
   draft.apiKey = ''
+  keyEdited.value = false
   testMessage.value = '已清除本机保存的 API Key。'
   testTone.value = 'idle'
 }
@@ -75,7 +81,9 @@ async function testConnection() {
   testTone.value = 'idle'
 
   try {
-    const latency = await testAIConnection(normalizeAIConfig(draft))
+    const latency = await testAIConnection(
+      prepareAIConfigForEndpoint(draft, ai.config, keyEdited.value),
+    )
     testMessage.value = `连接正常，往返 ${latency} ms。`
     testTone.value = 'success'
   } catch (cause) {
@@ -141,6 +149,7 @@ watch(
       testMessage.value = ''
       testTone.value = 'idle'
       showKey.value = false
+      keyEdited.value = false
       restoreFocus =
         document.activeElement instanceof HTMLElement
           ? document.activeElement
@@ -250,6 +259,7 @@ onBeforeUnmount(() => {
                 <input
                   ref="keyEl"
                   v-model="draft.apiKey"
+                  @input="keyEdited = true"
                   type="text"
                   autocomplete="off"
                   spellcheck="false"

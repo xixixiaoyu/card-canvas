@@ -188,6 +188,30 @@ create trigger cards_set_server_updated_at
 before insert or update on public.cards
 for each row execute function public.set_server_updated_at();
 
+create or replace function public.prevent_purged_card_resurrection()
+returns trigger
+language plpgsql
+as $$
+begin
+  if old.purged then
+    if not new.purged or not new.is_deleted then
+      raise exception 'permanently deleted cards cannot be restored'
+        using errcode = '23514';
+    end if;
+    new.title = '';
+    new.content = '';
+    new.tags = '{}';
+    new.highlights = null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists cards_prevent_purged_resurrection on public.cards;
+create trigger cards_prevent_purged_resurrection
+before update on public.cards
+for each row execute function public.prevent_purged_card_resurrection();
+
 drop trigger if exists attachments_set_server_updated_at on public.attachments;
 create trigger attachments_set_server_updated_at
 before insert or update on public.attachments

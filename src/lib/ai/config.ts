@@ -93,6 +93,28 @@ export function aiKeyMatchesEndpoint(config: AIConfig) {
   )
 }
 
+export function prepareAIConfigForEndpoint(
+  value: unknown,
+  previous?: AIConfig,
+  forceKeyBinding = false,
+) {
+  let normalized = normalizeAIConfig(value)
+  if (!normalized.apiKey) return normalized
+
+  if (forceKeyBinding || !previous || normalized.apiKey !== previous.apiKey) {
+    normalized = { ...normalized, apiKeyEndpoint: normalized.baseUrl }
+    return normalized
+  }
+
+  if (
+    previous.baseUrl !== normalized.baseUrl &&
+    normalized.apiKeyEndpoint !== normalized.baseUrl
+  ) {
+    normalized = { ...normalized, apiKey: '', apiKeyEndpoint: undefined }
+  }
+  return normalized
+}
+
 export function loadAIConfig(storage: Storage | null = browserStorage()) {
   try {
     const raw = storage?.getItem(AI_CONFIG_STORAGE_KEY)
@@ -121,15 +143,7 @@ export function saveAIConfig(
   storage: Storage | null = browserStorage(),
   previousConfig?: AIConfig,
 ) {
-  let normalized = normalizeAIConfig(config)
-  if (
-    previousConfig &&
-    previousConfig.baseUrl !== normalized.baseUrl &&
-    previousConfig.apiKey &&
-    normalized.apiKey === previousConfig.apiKey
-  ) {
-    normalized = { ...normalized, apiKey: '', apiKeyEndpoint: undefined }
-  }
+  const normalized = prepareAIConfigForEndpoint(config, previousConfig)
 
   try {
     storage?.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(normalized))

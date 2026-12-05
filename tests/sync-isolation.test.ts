@@ -50,6 +50,10 @@ describe('sync account isolation', () => {
     expect(await db.cards.get('card-owner-a')).toBeDefined()
     expect(await db.syncOutbox.count()).toBe(0)
     expect(supabaseApi.getSupabaseClient).not.toHaveBeenCalled()
+
+    await sync.synchronize()
+    expect(sync.phase).toBe('locked')
+    expect(supabaseApi.getSupabaseClient).not.toHaveBeenCalled()
   })
 
   it('exposes the local owner and can close the account workspace', async () => {

@@ -13,6 +13,7 @@ import {
 import { useAuthStore } from '../../stores/auth'
 import { useSyncStore } from '../../stores/sync'
 import { useToastStore } from '../../stores/toast'
+import type { SyncConflict } from '../../lib/sync/types'
 import AuthModal from './AuthModal.vue'
 
 const auth = useAuthStore()
@@ -85,6 +86,15 @@ async function resolveConflict(key: string, strategy: 'local' | 'remote') {
   } finally {
     resolvingConflictKey.value = null
   }
+}
+
+function canKeepConflictLocal(conflict: SyncConflict) {
+  return !(
+    conflict.table === 'cards' &&
+    conflict.remote?.purged === true &&
+    conflict.local.operation !== 'delete' &&
+    conflict.local.payload.purged !== true
+  )
 }
 
 watch(
@@ -230,8 +240,15 @@ onBeforeUnmount(() => {
               >
                 {{ conflict.table }} · {{ conflict.recordId }}
               </p>
+              <p
+                v-if="!canKeepConflictLocal(conflict)"
+                class="mt-1 text-[8px] leading-4 text-rose-600 dark:text-rose-300"
+              >
+                云端已永久删除，只能采用云端删除结果
+              </p>
               <div class="mt-1.5 flex gap-1.5">
                 <button
+                  v-if="canKeepConflictLocal(conflict)"
                   type="button"
                   class="rounded-full border border-stone-200/80 px-2 py-1 text-[8px] text-stone-600 hover:bg-white disabled:opacity-40 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.06]"
                   :disabled="Boolean(resolvingConflictKey)"
