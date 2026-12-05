@@ -88,6 +88,16 @@ async function resolveConflict(key: string, strategy: 'local' | 'remote') {
   }
 }
 
+async function resolveAllConflicts(strategy: 'local' | 'remote') {
+  if (resolvingConflictKey.value) return
+  resolvingConflictKey.value = '__all__'
+  try {
+    await sync.resolveAllConflicts(strategy)
+  } finally {
+    resolvingConflictKey.value = null
+  }
+}
+
 function canKeepConflictLocal(conflict: SyncConflict) {
   return !(
     conflict.table === 'cards' &&
@@ -230,6 +240,24 @@ onBeforeUnmount(() => {
             >
               {{ sync.conflicts.length }} 个跨设备冲突
             </p>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                class="rounded-full border border-stone-200/80 bg-white/45 px-2.5 py-1 text-[8px] text-stone-600 hover:bg-white disabled:opacity-40 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+                :disabled="Boolean(resolvingConflictKey)"
+                @click="resolveAllConflicts('local')"
+              >
+                全部保留本机
+              </button>
+              <button
+                type="button"
+                class="rounded-full bg-stone-900 px-2.5 py-1 text-[8px] text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900"
+                :disabled="Boolean(resolvingConflictKey)"
+                @click="resolveAllConflicts('remote')"
+              >
+                全部采用云端
+              </button>
+            </div>
             <div
               v-for="conflict in sync.conflicts.slice(0, 3)"
               :key="conflict.key"

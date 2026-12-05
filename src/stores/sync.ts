@@ -26,6 +26,7 @@ import {
   shouldAcceptRemoteRevision,
   type RemoteRow,
 } from '../lib/sync/mapping'
+import { boardItemPayloadMatchesRemote } from '../lib/sync/conflicts'
 import {
   queueFullWorkspaceSnapshot,
   queueRecordForSync,
@@ -487,6 +488,46 @@ export const useSyncStore = defineStore('sync', () => {
     await refreshConflicts()
   }
 
+  async function adoptRemoteEntry(
+    table: SyncTableName,
+    remote: RemoteRow,
+    key: string,
+  ) {
+    await applyRemoteRows(table, [remote], { force: true })
+    await db.syncOutbox.delete(key)
+    await db.syncConflicts.delete(key)
+  }
+
+  async function repairRedundantBoardItemConflicts(
+    supabase: SupabaseClient,
+    userId: string,
+  ) {
+    const stored = await db.syncConflicts
+      .where('table')
+      .equals('boardItems')
+      .toArray()
+    if (!stored.length) return false
+
+    let repaired = 0
+    for (const conflict of stored) {
+      const [remote, current] = await Promise.all([
+        fetchRemoteRow(supabase, 'boardItems', userId, conflict.recordId),
+        db.syncOutbox.get(conflict.key),
+      ])
+      const entry = current ?? conflict.local
+      if (!remote || !boardItemPayloadMatchesRemote(entry, remote)) continue
+      await adoptRemoteEntry('boardItems', remote, conflict.key)
+      repaired += 1
+    }
+
+    if (repaired) {
+      await refreshConflicts()
+      await refreshPendingCount()
+      broadcastWorkspaceChange('all')
+    }
+    return repaired > 0
+  }
+
   async function writeRemoteEntry(
     supabase: SupabaseClient,
     userId: string,
@@ -507,6 +548,9 @@ export const useSyncStore = defineStore('sync', () => {
         .eq('server_updated_at', entry.baseServerUpdatedAt)
         .select('*')
     }
+    if (entry.operation === 'delete' || entry.payload.isDeleted === true) {
+      return table.upsert(row, { onConflict: 'user_id,id' }).select('*')
+    }
     return table.insert(row).select('*')
   }
 
@@ -515,6 +559,47 @@ export const useSyncStore = defineStore('sync', () => {
     userId: string,
     entry: SyncOutboxRecord,
   ) {
+    if (!entry.baseServerUpdatedAt) {
+      let remote: RemoteRow | null = null
+      try {
+        remote = await fetchRemoteRow(
+          supabase,
+          entry.table,
+          userId,
+          entry.recordId,
+        )
+      } catch {
+        // A failed preflight read must not block a tombstone or a new insert.
+      }
+      if (!remote && entry.operation === 'delete') {
+        await removePushedEntries([entry])
+        return { skipped: false, usedZoneMembershipFallback: false }
+      }
+      const localTombstone =
+        entry.operation === 'delete' || entry.payload.isDeleted === true
+      if (remote && localTombstone && remote.is_deleted === true) {
+        if (entry.operation === 'delete') {
+          await removePushedEntries([entry])
+        } else {
+          await adoptRemoteEntry(entry.table, remote, entry.key)
+        }
+        return { skipped: false, usedZoneMembershipFallback: false }
+      }
+      if (remote) {
+        if (
+          entry.table === 'boardItems' &&
+          boardItemPayloadMatchesRemote(entry, remote)
+        ) {
+          await adoptRemoteEntry(entry.table, remote, entry.key)
+          return { skipped: false, usedZoneMembershipFallback: false }
+        }
+        await recordConflict(entry, remote)
+        throw new Error(
+          '检测到跨设备同步冲突。本机修改已保留，请在云端账号菜单中处理。',
+        )
+      }
+    }
+
     let result = await writeRemoteEntry(supabase, userId, entry)
     let usedZoneMembershipFallback = false
 
@@ -631,62 +716,104 @@ export const useSyncStore = defineStore('sync', () => {
     }
   }
 
-  async function resolveConflict(
-    key: string,
+  async function resolveConflicts(
+    keys: string[],
     strategy: 'local' | 'remote',
   ): Promise<boolean> {
     if (!hasActiveOwnership()) return false
-    const conflict = await db.syncConflicts.get(key)
-    if (!conflict) return false
+    const remoteRows = new Map<SyncTableName, RemoteRow[]>()
+    const localDeletions: Array<{
+      table: SyncTableName
+      recordId: string
+    }> = []
+    let resolved = 0
+    let blocked = 0
 
-    const latestLocal = (await db.syncOutbox.get(key)) ?? conflict.local
-    const localPermanentlyDeletes =
-      latestLocal.operation === 'delete' || latestLocal.payload.purged === true
-    if (
-      strategy === 'local' &&
-      conflict.table === 'cards' &&
-      conflict.remote?.purged === true &&
-      !localPermanentlyDeletes
-    ) {
-      error.value =
-        '云端已永久删除这张卡片，不能用旧设备上的正文恢复。请采用云端结果，或将正文另存为新卡片。'
-      return false
-    }
+    for (const key of keys) {
+      const conflict = await db.syncConflicts.get(key)
+      if (!conflict) continue
+      const latestLocal = (await db.syncOutbox.get(key)) ?? conflict.local
+      const localPermanentlyDeletes =
+        latestLocal.operation === 'delete' ||
+        latestLocal.payload.purged === true
 
-    if (strategy === 'remote') {
-      await db.syncOutbox.delete(conflict.key)
-      await db.syncConflicts.delete(conflict.key)
-      if (conflict.remote) {
-        await applyRemoteRows(conflict.table, [conflict.remote], {
-          force: true,
-        })
-      } else {
-        await removeLocalConflictRecord(conflict.table, conflict.recordId)
+      if (
+        strategy === 'local' &&
+        conflict.table === 'cards' &&
+        conflict.remote?.purged === true &&
+        !localPermanentlyDeletes
+      ) {
+        blocked += 1
+        continue
       }
-    } else {
-      const remoteTime =
-        conflict.remote && typeof conflict.remote.server_updated_at === 'string'
-          ? conflict.remote.server_updated_at
-          : undefined
-      await db.syncOutbox.put({
-        ...latestLocal,
-        payload:
-          conflict.table === 'cards' &&
-          latestLocal.operation !== 'delete' &&
-          latestLocal.payload.purged !== true
-            ? { ...latestLocal.payload, purged: false }
-            : latestLocal.payload,
-        baseServerUpdatedAt: remoteTime,
-        changeId: `change-${crypto.randomUUID()}`,
-        updatedAt: Date.now(),
-      })
-      await db.syncConflicts.delete(conflict.key)
+
+      if (strategy === 'remote') {
+        await db.syncOutbox.delete(conflict.key)
+        await db.syncConflicts.delete(conflict.key)
+        if (conflict.remote) {
+          remoteRows.set(conflict.table, [
+            ...(remoteRows.get(conflict.table) ?? []),
+            conflict.remote,
+          ])
+        } else {
+          localDeletions.push({
+            table: conflict.table,
+            recordId: conflict.recordId,
+          })
+        }
+      } else {
+        const remoteTime =
+          conflict.remote &&
+          typeof conflict.remote.server_updated_at === 'string'
+            ? conflict.remote.server_updated_at
+            : undefined
+        await db.syncOutbox.put({
+          ...latestLocal,
+          payload:
+            conflict.table === 'cards' &&
+            latestLocal.operation !== 'delete' &&
+            latestLocal.payload.purged !== true
+              ? { ...latestLocal.payload, purged: false }
+              : latestLocal.payload,
+          baseServerUpdatedAt: remoteTime,
+          changeId: `change-${crypto.randomUUID()}`,
+          updatedAt: Date.now(),
+        })
+        await db.syncConflicts.delete(conflict.key)
+      }
+      resolved += 1
     }
 
+    if (localDeletions.length) {
+      await withSyncTrackingSuppressed(async () => {
+        for (const local of localDeletions) {
+          await removeLocalConflictRecord(local.table, local.recordId)
+        }
+      })
+    }
+    for (const [table, rows] of remoteRows) {
+      await applyRemoteRows(table, rows, { force: true })
+    }
+
+    await refreshPendingCount()
     await refreshConflicts()
-    await broadcastResolvedWorkspace()
-    if (strategy === 'local') await synchronize()
-    return true
+    if (resolved) await broadcastResolvedWorkspace()
+    if (blocked) {
+      error.value =
+        '部分冲突涉及云端永久删除，不能用旧设备内容恢复，只能采用云端结果。'
+    }
+    if (strategy === 'local' && resolved) await synchronize()
+    return resolved > 0
+  }
+
+  function resolveConflict(key: string, strategy: 'local' | 'remote') {
+    return resolveConflicts([key], strategy)
+  }
+
+  async function resolveAllConflicts(strategy: 'local' | 'remote') {
+    const keys = (await db.syncConflicts.toArray()).map((entry) => entry.key)
+    if (!keys.length) return false
+    return resolveConflicts(keys, strategy)
   }
 
   async function broadcastResolvedWorkspace() {
@@ -1001,6 +1128,10 @@ export const useSyncStore = defineStore('sync', () => {
           pullError = cause
         }
         if (!isCurrentRun()) return
+        if (!pullError) {
+          await repairRedundantBoardItemConflicts(supabase, userId)
+          if (!isCurrentRun()) return
+        }
         try {
           // Tombstones must not be trapped behind a failing pull. Only upload
           // deletes while the pull is incomplete so stale live edits cannot
@@ -1276,6 +1407,7 @@ export const useSyncStore = defineStore('sync', () => {
     refreshPendingCount,
     refreshConflicts,
     resolveConflict,
+    resolveAllConflicts,
     probeOwner,
     clearLocalWorkspace,
   }

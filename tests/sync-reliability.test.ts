@@ -36,7 +36,7 @@ function createSupabaseMock(options: MockOptions = {}) {
   }
   const write = vi.fn(
     (
-      kind: 'insert' | 'update',
+      kind: 'insert' | 'update' | 'upsert',
       table: string,
       rows: Array<Record<string, unknown>>,
     ) => {
@@ -131,6 +131,12 @@ function createSupabaseMock(options: MockOptions = {}) {
         insert: (
           rows: Array<Record<string, unknown>> | Record<string, unknown>,
         ) => insert(table, rows),
+        upsert: (
+          rows: Array<Record<string, unknown>> | Record<string, unknown>,
+        ) => ({
+          select: () =>
+            write('upsert', table, Array.isArray(rows) ? rows : [rows]),
+        }),
         update: (row: Record<string, unknown>) => update(table, row),
       }
     },
@@ -194,7 +200,7 @@ describe('sync reliability', () => {
     await sync.start('user-a')
 
     expect(write).toHaveBeenCalledTimes(1)
-    expect(write.mock.calls[0]?.[0]).toBe('insert')
+    expect(write.mock.calls[0]?.[0]).toBe('upsert')
     expect(write.mock.calls[0]?.[2]).toEqual([
       expect.objectContaining({
         id: 'card-delete',
@@ -263,6 +269,176 @@ describe('sync reliability', () => {
     expect(await db.syncMeta.get(tableFullPullKey('cards'))).toMatchObject({
       value: fullPullAt,
     })
+  })
+
+  it('adopts an identical legacy board-item projection without a conflict', async () => {
+    const item = {
+      id: 'projection-legacy-clean',
+      cardId: 'card-a',
+      boardId: 'board-main',
+      x: 120,
+      y: 80,
+      width: 420,
+      updatedAt: 5000,
+    }
+    await db.boardItems.put(item)
+    await db.syncOutbox.put({
+      key: 'boardItems:projection-legacy-clean',
+      table: 'boardItems',
+      recordId: item.id,
+      operation: 'upsert',
+      payload: item,
+      updatedAt: item.updatedAt,
+    })
+    const { client } = createSupabaseMock({
+      remoteRows: {
+        board_items: [
+          {
+            id: item.id,
+            card_id: item.cardId,
+            board_id: item.boardId,
+            x: item.x,
+            y: item.y,
+            width: item.width,
+            zone_id: null,
+            color: null,
+            is_deleted: false,
+            updated_at: 5000,
+            server_updated_at: '2026-11-15T10:00:00.000Z',
+          },
+        ],
+      },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+
+    expect(sync.conflicts).toHaveLength(0)
+    expect(
+      await db.syncOutbox.get('boardItems:projection-legacy-clean'),
+    ).toBeUndefined()
+    expect(await db.boardItems.get(item.id)).toMatchObject({
+      x: 120,
+      y: 80,
+      serverUpdatedAt: '2026-11-15T10:00:00.000Z',
+    })
+  })
+
+  it('repairs existing identical legacy board-item conflicts automatically', async () => {
+    const item = {
+      id: 'projection-legacy-existing',
+      cardId: 'card-a',
+      boardId: 'board-main',
+      x: 240,
+      y: 160,
+      width: 420,
+      updatedAt: 5000,
+    }
+    const entry = {
+      key: 'boardItems:projection-legacy-existing',
+      table: 'boardItems' as const,
+      recordId: item.id,
+      operation: 'upsert' as const,
+      payload: item,
+      updatedAt: item.updatedAt,
+    }
+    const remote = {
+      id: item.id,
+      card_id: item.cardId,
+      board_id: item.boardId,
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      zone_id: null,
+      color: null,
+      is_deleted: false,
+      updated_at: 5000,
+      server_updated_at: '2026-11-15T10:00:00.000Z',
+    }
+    await db.boardItems.put(item)
+    await db.syncOutbox.put(entry)
+    await db.syncConflicts.put({
+      key: entry.key,
+      table: 'boardItems',
+      recordId: item.id,
+      local: entry,
+      remote,
+      detectedAt: 6000,
+    })
+    const { client } = createSupabaseMock({
+      remoteRows: { board_items: [remote] },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+
+    const sync = useSyncStore()
+    await sync.start('user-a')
+
+    expect(sync.conflicts).toHaveLength(0)
+    expect(await db.syncOutbox.get(entry.key)).toBeUndefined()
+    expect(await db.syncConflicts.get(entry.key)).toBeUndefined()
+  })
+
+  it('can resolve a batch of real layout conflicts with the cloud version', async () => {
+    const makeItem = (suffix: string, x: number) => ({
+      id: `projection-batch-${suffix}`,
+      cardId: `card-${suffix}`,
+      boardId: 'board-main',
+      x,
+      y: 0,
+      width: 420,
+      updatedAt: 5000,
+    })
+    const localA = makeItem('a', 10)
+    const localB = makeItem('b', 20)
+    const remotes = [localA, localB].map((item) => ({
+      id: item.id,
+      card_id: item.cardId,
+      board_id: item.boardId,
+      x: item.x + 100,
+      y: item.y,
+      width: item.width,
+      zone_id: null,
+      color: null,
+      is_deleted: false,
+      updated_at: 5000,
+      server_updated_at: '2026-11-15T10:00:00.000Z',
+    }))
+    for (const [index, item] of [localA, localB].entries()) {
+      const key = `boardItems:${item.id}`
+      const entry = {
+        key,
+        table: 'boardItems' as const,
+        recordId: item.id,
+        operation: 'upsert' as const,
+        payload: item,
+        updatedAt: item.updatedAt,
+      }
+      await db.boardItems.put(item)
+      await db.syncOutbox.put(entry)
+      await db.syncConflicts.put({
+        key,
+        table: 'boardItems',
+        recordId: item.id,
+        local: entry,
+        remote: remotes[index]!,
+        detectedAt: 6000 + index,
+      })
+    }
+    const { client } = createSupabaseMock({
+      remoteRows: { board_items: remotes },
+    })
+    supabaseApi.getSupabaseClient.mockResolvedValue(client)
+    const sync = useSyncStore()
+    await sync.start('user-a')
+    expect(sync.conflicts).toHaveLength(2)
+
+    await expect(sync.resolveAllConflicts('remote')).resolves.toBe(true)
+
+    expect(sync.conflicts).toHaveLength(0)
+    expect(await db.syncOutbox.count()).toBe(0)
+    expect(await db.boardItems.get(localA.id)).toMatchObject({ x: 110 })
+    expect(await db.boardItems.get(localB.id)).toMatchObject({ x: 120 })
   })
 
   it('keeps local work and exposes a conflict instead of overwriting a newer remote revision', async () => {
@@ -455,7 +631,7 @@ describe('sync reliability', () => {
     await expect(
       sync.resolveConflict('cards:card-conflict-purged', 'local'),
     ).resolves.toBe(false)
-    expect(sync.error).toContain('云端已永久删除')
+    expect(sync.error).toContain('永久删除')
     expect(await db.syncOutbox.get('cards:card-conflict-purged')).toBeDefined()
     expect((await db.cards.get(card.id))?.content).toBe('不应恢复')
   })
